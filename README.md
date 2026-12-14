@@ -54,31 +54,47 @@ Two guards keep that safe:
 > *"Prepare a meal for my wife: 1) get groceries, 2) wash + confirm the dish with her +
 > cook it, 3) prepare drinks, 4) clean the dining area."*
 
-`plan_task` shows the plan as a boxed graph, stage by stage (steps in one stage run in
-parallel), and waits for **Proceed / Edit / Cancel**:
+`plan_task` draws the real task graph in the terminal — boxes side by side run in
+parallel, and the lines show exactly which step feeds which — then waits for
+**Proceed / Edit / Cancel**:
 
 ```text
-◆ Plan ready — waiting for your approval  7 steps · 4 stages · up to 2 in parallel
+◆ Plan ready — waiting for your approval  7 steps · 4 stages · up to 3 in parallel
+  Add three new commands (wordcount, slugify, reverse) to textkit, register them, update …
 
-  STAGE 1 · start
-  ╭─ G ─────────────────── ◆ ╮
-  │ ✓ Groceries              │
-  │ done · inline            │
-  ╰──────────────────────────╯
-    │
-  STAGE 2 · 2 in parallel · after G
-  ╭─ C ─────────────────── ◆ ╮ ╭─ R ─────────────────── ◆ ╮
-  │ ● Menu?                  │ │ ● Drinks                 │
-  │ running · inline         │ │ running · delegate       │
-  ╰──────────────────────────╯ ╰──────────────────────────╯
-  …
+                                ╭─ recon ─────────────── ◆ ╮
+                                │ ○ Inspect repo           │
+                                │   conventions            │
+                                │ ready · delegate         │
+                                ╰─────────────┬────────────╯
+                ╭─────────────────────────────┼─────────────────────────────╮
+                ▼                             ▼                             ▼
+  ╭─ wc ─────────────────────╮  ╭─ slug ───────────────────╮  ╭─ rev ────────────────────╮
+  │ · Implement wordcount cmd│  │ · Implement slugify cmd +│  │ · Implement reverse cmd +│
+  │   + tests                │  │   tests                  │  │   tests                  │
+  │ waiting · worker         │  │ waiting · worker         │  │ waiting · worker         │
+  ╰─────────────┬────────────╯  ╰─────────────┬────────────╯  ╰─────────────┬────────────╯
+                ╰──────────────┬──────────────┴──────────────┬──────────────╯
+                               ▼                             ▼
+                 ╭─ cli ────────────────────╮  ╭─ readme ─────────────────╮
+                 │ · Register 3 commands in │  │ · Add 3 rows to README   │
+                 │   src/cli.js             │  │   table                  │
+                 │ waiting · inline         │  │ waiting · delegate       │
+                 ╰─────────────┬────────────╯  ╰─────────────┬────────────╯
+                               ╰──────────────┬──────────────╯
+                                              ▼
+                                ╭─ verify ─────────────────╮
+                                │ · Run npm test and fix   │
+                                │   failures               │
+                                │ waiting · worker         │
+                                ╰──────────────────────────╯
   ✓ done   ● running   ⇄ merge   ○ ready   · waiting   ◆ compaction point
 ```
 
 While it runs, a short live widget sits above the editor:
 
 ```text
-◆ PilotDAG  ━━━━━━━━━━━━─────────  14%  1/7 done  ● 2 running  ⇄ 1 to merge   alt+m ▾  alt+g ⤢
+◆ PilotDAG  ━━━━━━━━━━━━─────────  14%  1/7 done  ● 2 running  ⇄ 1 to merge   click or /dag ⤢
   ✓ recon ─▶ ⇄ wc  ● slug  ● rev ─▶ · cli  · readme ─▶ · verify
   ↳ running slug, rev  ·  merge wc
 ```
@@ -104,7 +120,7 @@ user: "complex task…"
        ├─ shows a ▶ Proceed / ✏ Edit / ✖ Cancel gate  (or auto-approves)
        └─ returns the approved DAG (persisted in the tool result)
   └─ agent executes nodes in order, calling mark_node(id, summary)
-       ├─ live progress widget above the editor (alt+m to shrink / hide)
+       ├─ live progress widget above the editor (click it, or /dag, for the full view)
        └─ at a ◆ compaction point, when context ≥ threshold → smart compaction is scheduled
   └─ turn_end → summarize the reachability-dead context (continue: true) → run keeps going
   └─ 🎉 task finished with a small, relevant context
@@ -127,10 +143,16 @@ results), and the summary is focused by the DAG's `survives` notes.
 
 | Control | Action |
 |---|---|
-| `alt+m` | Cycle the widget: **compact → mini (one line) → hidden** (footer shows `◆ PilotDAG 3/7`) |
-| `alt+g` or `/pilotdag` | Open the full view. Scroll with ↑↓ / j k, PgUp PgDn, g G, **mouse wheel or drag**; Esc closes |
-| `/pilotdag mini` · `compact` · `hide` | Set the widget size directly |
+| **Click the widget** | Open the full view (Pi's fullscreen mode, the default, passes mouse clicks to it) |
+| `/dag` | Open the full view (works everywhere). `/pilotdag` is an alias |
+| In the full view | Scroll with **mouse wheel or drag**, ↑↓ / j k, PgUp PgDn, g G · **m** cycles the widget size · **Esc** closes |
+| `/dag mini` · `/dag compact` · `/dag hide` | Set the widget size: 3 lines, 1 line, or hidden (footer shows `◆ PilotDAG 3/7`) |
 | `ctrl+o` (Pi's expand key) | Expand a tool card to see full details |
+| `alt+m` / `alt+g` | Optional shortcuts for widget size / full view. On macOS they need "Option as Meta" in your terminal settings |
+
+How the graph is drawn: each row of boxes can run in parallel, lines show the real
+dependencies, links already implied through another step are left out, and a rare link
+that skips a row is written inside the box (`↖ after x`).
 
 The widget leaves the screen when the plan finishes or is cancelled. All drawing uses
 single-width symbols (no emoji), so lines never break or misalign in any terminal.
@@ -290,6 +312,7 @@ because removing stale noise reduces context rot (e.g. ReCAP's gains over full h
 - [x] **v1.8** — compaction cuts at step boundaries (forget finished steps, not old messages)
 - [x] **v1.9** — step start markers: compaction never cuts into an unfinished step; recent tail always kept
 - [x] **v1.10** — terminal UI: boxed stage graph, compact / mini / hidden widget, scrollable full view (`alt+g`), result cards; glob-aware parallel lanes; clear "commit to keep the checkout clean" guidance
+- [x] **v1.11** — real DAG edges (fan-out / fan-in lines, per-edge arrows, no crossings where avoidable, implied links hidden); Mac-friendly controls: click the widget, `/dag`, `m` in the full view
 - [ ] **v2** — exact reachability-dead set analysis (CWL/StateComp-style) + deterministic eviction option
 - [ ] **v2.7** — fully-automatic sub-agent spawning (extension launches children, not just guides)
 - [ ] **v3** — auto mode: threshold-triggered DAG compaction with no agent prompt

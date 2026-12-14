@@ -228,7 +228,7 @@ function activityLine(s: Styler, state: DagState, width: number): string | null 
 	return fit("  " + s.fg("dim", "↳ ") + parts.join(s.fg("dim", "  ·  ")), width);
 }
 
-export function widgetLines(state: DagState, width: number, s: Styler, mode: WidgetMode, hint = "alt+m ▾  alt+g ⤢"): string[] {
+export function widgetLines(state: DagState, width: number, s: Styler, mode: WidgetMode, hint = "click or /dag ⤢"): string[] {
 	if (mode === "hidden" || width < 10) return [];
 	const p = progressOf(state);
 	if (mode === "mini" || p.complete) {
@@ -261,65 +261,256 @@ export function statusText(state: DagState, s: Styler): string {
 
 const TIER_NAME = ["inline", "delegate", "worker"];
 
-function box(s: Styler, state: DagState, n: DagNode, inner: number, minLabelRows = 1): string[] {
+/** Box content rows (without borders): label (≤2 lines), optional "after" note, status line. */
+function boxRows(s: Styler, state: DagState, n: DagNode, inner: number, note: string[]): string[] {
 	const v = nodeVis(state, n);
-	const tone: Tone = v === "waiting" ? "dim" : v === "ready" ? "muted" : TONE[v];
-	const b = (t: string) => s.fg(tone, t);
-	const id = ` ${n.id} `;
-	const mark = n.compactionPoint ? ` ${COMPACT_MARK} ` : "";
-	const idPart = fit(id, Math.max(1, inner - visibleWidth(mark) - 1));
-	const dashes = Math.max(0, inner - 1 - visibleWidth(idPart) - visibleWidth(mark));
-	const top = b("╭─") + s.bold(s.fg(v === "waiting" ? "dim" : "text", idPart)) + b("─".repeat(dashes)) + s.fg("dim", mark) + b("╮");
-	// Label wraps onto at most two lines (planner labels are short, but be safe).
 	const textW = Math.max(4, inner - 3);
 	let labelLines = wrapTextWithAnsi(n.label, textW);
 	if (labelLines.length > 2) labelLines = [labelLines[0], fit(labelLines.slice(1).join(" "), textW)];
 	const paint = (t: string) => (v === "waiting" ? s.fg("muted", t) : t);
-	const labels = labelLines.map((l, i) => (i === 0 ? s.fg(TONE[v], GLYPH[v]) + " " : "  ") + paint(l));
-	const meta = s.fg(v === "waiting" ? "dim" : TONE[v] === "text" ? "muted" : TONE[v], WORD[v]) + s.fg("dim", ` · ${TIER_NAME[n.tier] ?? "agent"}`);
+	const rows = labelLines.map((l, i) => (i === 0 ? s.fg(TONE[v], GLYPH[v]) + " " : "  ") + paint(l));
+	if (note.length) rows.push(s.fg("dim", fit("↖ after " + note.join(", "), inner - 1)));
+	const tier = ` · ${TIER_NAME[n.tier] ?? "agent"}`;
+	const fitsTier = visibleWidth(WORD[v] + tier) <= inner - 1;
+	rows.push(s.fg(v === "waiting" ? "dim" : TONE[v] === "text" ? "muted" : TONE[v], WORD[v]) + (fitsTier ? s.fg("dim", tier) : ""));
+	return rows;
+}
+
+/** Bordered box, padded to `height` content rows. `down` puts a ┬ on the bottom border. */
+function boxLines(s: Styler, state: DagState, n: DagNode, inner: number, rows: string[], height: number, down: boolean): string[] {
+	const v = nodeVis(state, n);
+	const tone: Tone = v === "waiting" ? "dim" : v === "ready" ? "muted" : TONE[v];
+	const b = (t: string) => s.fg(tone, t);
+	const mark = n.compactionPoint ? ` ${COMPACT_MARK} ` : "";
+	const idPart = fit(` ${n.id} `, Math.max(1, inner - visibleWidth(mark) - 1));
+	const dashes = Math.max(0, inner - 1 - visibleWidth(idPart) - visibleWidth(mark));
+	const top = b("╭─") + s.bold(s.fg(v === "waiting" ? "dim" : "text", idPart)) + b("─".repeat(dashes)) + s.fg("dim", mark) + b("╮");
 	const row = (content: string) => b("│") + " " + pad(content, inner - 1) + b("│");
-	while (labels.length < minLabelRows) labels.push("");
-	return [top, ...labels.map(row), row(meta), b("╰" + "─".repeat(inner) + "╯")];
+	const body = [...rows];
+	while (body.length < height) body.splice(body.length - 1, 0, "");
+	const half = Math.floor(inner / 2);
+	const bottom = down ? b("╰" + "─".repeat(half)) + s.fg("muted", "┬") + b("─".repeat(inner - half - 1) + "╯") : b("╰" + "─".repeat(inner) + "╯");
+	return [top, ...body.map(row), bottom];
+}
+
+/** Bus-row glyph for a column with lines going up / down / left / right. */
+function busGlyph(up: boolean, down: boolean, left: boolean, right: boolean): string {
+	if (up && down) return left && right ? "┼" : left ? "┤" : right ? "├" : "│";
+	if (up) return left && right ? "┴" : left ? "╯" : right ? "╰" : "│";
+	if (down) return left && right ? "┬" : left ? "╮" : right ? "╭" : "│";
+	return left || right ? "─" : " ";
 }
 
 /**
- * Stage-by-stage DAG with one rounded box per step. Boxes in the same stage can
- * run in parallel. Falls back to a plain list when the terminal is very narrow.
+ * Drop dependencies that are already implied through another dependency
+ * (transitive reduction), so the drawing shows only the links that matter.
+ */
+export function reduceDeps(nodes: DagNode[]): DagNode[] {
+	const byId = new Map(nodes.map((n) => [n.id, n]));
+	const reach = new Map<string, Set<string>>();
+	const ancestors = (id: string, guard = new Set<string>()): Set<string> => {
+		const known = reach.get(id);
+		if (known) return known;
+		const out = new Set<string>();
+		if (guard.has(id)) return out;
+		guard.add(id);
+		for (const d of byId.get(id)?.deps ?? []) {
+			if (!byId.has(d)) continue;
+			out.add(d);
+			for (const a of ancestors(d, guard)) out.add(a);
+		}
+		reach.set(id, out);
+		return out;
+	};
+	return nodes.map((n) => {
+		const deps = n.deps.filter((d) => !n.deps.some((o) => o !== d && ancestors(o).has(d)));
+		return deps.length === n.deps.length ? n : { ...n, deps };
+	});
+}
+
+/** Reorder each stage so children sit under their parents (fewer crossing lines). */
+function orderStages(stages: DagNode[][]): DagNode[][] {
+	const out: DagNode[][] = [];
+	stages.forEach((stage, k) => {
+		if (k === 0) {
+			out.push([...stage]);
+			return;
+		}
+		const prev = new Map(out[k - 1].map((n, i) => [n.id, i]));
+		const score = (n: DagNode, i: number) => {
+			const idx = n.deps.map((d) => prev.get(d)).filter((x): x is number => x !== undefined);
+			return idx.length ? idx.reduce((a, b) => a + b, 0) / idx.length : prev.size + i;
+		};
+		out.push(stage.map((n, i) => ({ n, sc: score(n, i), i })).sort((a, b) => a.sc - b.sc || a.i - b.i).map((x) => x.n));
+	});
+	return out;
+}
+
+/**
+ * Edge rows between two stages. If every group of touching edges is complete
+ * (all its parents feed all its children) one shared bus row is exact. Otherwise
+ * each parent gets its own track row, so every edge stays readable; a vertical
+ * line passing a foreign track is drawn as │ (a crossing, not a junction).
+ */
+function routeBand(s: Styler, edges: Array<[string, string]>, centre: Map<string, number>, width: number, inner: number): string[] {
+	const px = (id: string) => centre.get(id)!;
+	const spans = edges.map(([p, c]) => [Math.min(px(p), px(c)), Math.max(px(p), px(c))] as [number, number]);
+	const group = edges.map((_, i) => i);
+	const find = (i: number): number => (group[i] === i ? i : (group[i] = find(group[i])));
+	for (let i = 0; i < edges.length; i++)
+		for (let j = i + 1; j < edges.length; j++)
+			if (spans[i][0] <= spans[j][1] && spans[j][0] <= spans[i][1]) group[find(i)] = find(j);
+	const groups = new Map<number, number[]>();
+	edges.forEach((_, i) => {
+		const g = find(i);
+		groups.set(g, [...(groups.get(g) ?? []), i]);
+	});
+	const complete = [...groups.values()].every((idx) => {
+		const ps = new Set(idx.map((i) => edges[i][0]));
+		const cs = new Set(idx.map((i) => edges[i][1]));
+		return idx.length === ps.size * cs.size;
+	});
+	const children = [...new Set(edges.map(([, c]) => c))];
+	const arrows = Array(width).fill(" ");
+	for (const c of children) if (px(c) < width) arrows[px(c)] = "▼";
+	const paint = (cells: string[]) => s.fg("muted", cells.join("").trimEnd());
+
+	if (complete) {
+		const ups = new Set(edges.map(([p]) => px(p)));
+		const downs = new Set(children.map(px));
+		const seg = new Set<number>();
+		for (const [a, b] of spans) for (let x = a; x < b; x++) seg.add(x);
+		const cells = Array.from({ length: width }, (_, x) => busGlyph(ups.has(x), downs.has(x), seg.has(x - 1), seg.has(x)));
+		return [paint(cells), paint(arrows)];
+	}
+
+	// One track row per parent; every edge enters its child at its own column ("port"),
+	// so lines never merge by accident. Crossings are drawn as │ through a broken ─.
+	const parents = [...new Set(edges.map(([p]) => p))].sort((a, b) => px(a) - px(b));
+	const track = new Map(parents.map((p, t) => [p, t]));
+	const parentCols = new Set(parents.map(px));
+	const half = Math.max(1, Math.floor(inner / 2) - 2);
+	const port = new Map<string, number>(); // key "p>c"
+	const used = new Set<number>();
+	for (const c of children) {
+		const ins = edges.filter(([, k]) => k === c).map(([p]) => p).sort((a, b) => px(a) - px(b));
+		const lo = px(c) - half;
+		const hi = px(c) + half;
+		// Straight drops first.
+		for (const p of ins) if (px(p) >= lo && px(p) <= hi && !used.has(px(p))) { port.set(`${p}>${c}`, px(p)); used.add(px(p)); }
+		ins.forEach((p, i) => {
+			if (port.has(`${p}>${c}`)) return;
+			const want = Math.round(px(c) + (i - (ins.length - 1) / 2) * 3);
+			for (let d = 0; d <= 2 * half; d++) {
+				for (const x of [want - d, want + d]) {
+					const near = (set: Set<number>) => set.has(x) || set.has(x - 1) || set.has(x + 1);
+					if (x < lo || x > hi || near(used) || near(parentCols) || port.has(`${p}>${c}`)) continue;
+					port.set(`${p}>${c}`, x);
+					used.add(x);
+				}
+			}
+			if (!port.has(`${p}>${c}`)) port.set(`${p}>${c}`, px(c));
+		});
+	}
+	const ports = edges.map(([p, c]) => ({ p, x: port.get(`${p}>${c}`)! }));
+	const arrowsP = Array(width).fill(" ");
+	for (const { x } of ports) if (x < width) arrowsP[x] = "▼";
+	const rows: string[] = [];
+	parents.forEach((p, t) => {
+		const own = new Set([px(p), ...ports.filter((e) => e.p === p).map((e) => e.x)]);
+		const ownPorts = new Set(ports.filter((e) => e.p === p).map((e) => e.x));
+		const a = Math.min(...own);
+		const b = Math.max(...own);
+		const cells = Array(width).fill(" ");
+		for (let x = 0; x < width; x++) {
+			const fromAbove = parents.some((q) => track.get(q)! > t && px(q) === x) || ports.some((e) => track.get(e.p)! < t && e.x === x);
+			if (own.has(x)) {
+				const up = x === px(p) || fromAbove;
+				const down = ownPorts.has(x) || fromAbove;
+				cells[x] = busGlyph(up, down, x > a, x < b);
+			} else if (fromAbove) cells[x] = "│";
+			else if (x > a && x < b) cells[x] = "─";
+		}
+		rows.push(paint(cells));
+	});
+	rows.push(paint(arrowsP));
+	return rows;
+}
+
+/**
+ * The task graph, drawn top-down: one row of boxes per stage (steps in a row can
+ * run in parallel) with the real dependency edges drawn between rows. Edges that
+ * cannot be drawn unambiguously (they skip a stage, or two groups cross) are
+ * written inside the box as "↖ after …". Narrow terminals get a plain list.
  */
 export function graphLines(state: DagState, width: number, s: Styler): string[] {
-	const stages = stagesOf(state.dag.nodes);
+	const nodes = reduceDeps(state.dag.nodes);
+	const stages = orderStages(stagesOf(nodes));
 	const out: string[] = [];
 	if (width < 24) {
-		for (const n of state.dag.nodes) {
+		for (const n of nodes) {
 			const v = nodeVis(state, n);
 			out.push(fit(`${s.fg(TONE[v], GLYPH[v])} ${n.id} ${s.fg("muted", n.label)}`, width));
 		}
 		return out;
 	}
-	const indent = 2;
-	const gap = 1;
-	const avail = width - indent;
-	// One box width for the whole graph, sized for the widest stage that fits.
+	const gap = 2;
+	const avail = width - 2;
 	const widest = Math.max(...stages.map((st) => st.length));
 	const perRowMax = Math.max(1, Math.min(widest, Math.floor((avail + gap) / (18 + gap))));
-	const inner = Math.max(14, Math.min(32, Math.floor((avail + gap) / perRowMax) - gap - 2));
-	const perRow = Math.max(1, Math.floor((avail + gap) / (inner + 2 + gap)));
+	const inner = Math.max(14, Math.min(30, Math.floor((avail + gap) / perRowMax) - gap - 2));
+	const boxW = inner + 2;
+	const perRow = Math.max(1, Math.floor((avail + gap) / (boxW + gap)));
+	const wraps = stages.some((st) => st.length > perRow);
+	const stageOf = new Map<string, number>();
+	stages.forEach((st, i) => st.forEach((n) => stageOf.set(n.id, i)));
+
+	// Column centres (only used when no stage wraps).
+	const rowW = (k: number) => k * boxW + (k - 1) * gap;
+	const graphW = Math.min(avail, rowW(Math.min(widest, perRow)));
+	const left0 = (k: number) => 2 + Math.max(0, Math.floor((graphW - rowW(k)) / 2));
+	const centre = new Map<string, number>();
+	if (!wraps) stages.forEach((st) => st.forEach((n, i) => centre.set(n.id, left0(st.length) + i * (boxW + gap) + 1 + Math.floor(inner / 2))));
+
+	// Which edges get drawn, and which become "after" notes.
+	const notes = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+	const drawnDown = new Set<string>();
+	const bands: string[][] = [];
+	for (let k = 0; k < stages.length - 1; k++) {
+		const children = stages[k + 1];
+		const edges: Array<[string, string]> = [];
+		for (const c of children)
+			for (const p of c.deps) {
+				if (wraps || stageOf.get(p) !== k) notes.get(c.id)!.push(p);
+				else edges.push([p, c.id]);
+			}
+		if (edges.length === 0) bands.push([""]);
+		else {
+			edges.forEach(([p]) => drawnDown.add(p));
+			bands.push(routeBand(s, edges, centre, width, inner));
+		}
+	}
+
 	stages.forEach((stage, si) => {
-		const deps = [...new Set(stage.flatMap((n) => n.deps))];
-		const par = stage.length > 1 ? s.fg("accent", ` · ${stage.length} in parallel`) : "";
-		const after = deps.length ? s.fg("dim", ` · after ${deps.join(", ")}`) : s.fg("dim", " · start");
-		out.push(fit(" ".repeat(indent) + s.fg("muted", s.bold(`STAGE ${si + 1}`)) + par + after, width));
+		// With arrows drawn, side-by-side boxes already say "parallel"; stage labels only when rows wrap.
+		if (wraps) {
+			const par = stage.length > 1 ? s.fg("accent", ` · ${stage.length} in parallel`) : "";
+			out.push(fit("  " + s.fg("muted", s.bold(`STAGE ${si + 1}`)) + par, width));
+		}
 		for (let r = 0; r < stage.length; r += perRow) {
 			const rowNodes = stage.slice(r, r + perRow);
-			// Same height for every box in a row: pad label rows to the tallest label.
-			const labelRows = Math.max(...rowNodes.map((n) => Math.min(2, wrapTextWithAnsi(n.label, Math.max(4, inner - 3)).length)));
-			const tall = rowNodes.map((n) => box(s, state, n, inner, labelRows));
-			const h = Math.max(...tall.map((bx) => bx.length));
-			for (let line = 0; line < h; line++) {
-				out.push(fit(" ".repeat(indent) + tall.map((bx) => bx[line]).join(" ".repeat(gap)), width));
+			const rows = rowNodes.map((n) => boxRows(s, state, n, inner, notes.get(n.id) ?? []));
+			const h = Math.max(...rows.map((x) => x.length));
+			const boxes = rowNodes.map((n, i) => boxLines(s, state, n, inner, rows[i], h, drawnDown.has(n.id)));
+			const lead = wraps ? 2 : left0(rowNodes.length);
+			for (let line = 0; line < h + 2; line++) {
+				out.push(fit(" ".repeat(lead) + boxes.map((bx) => bx[line]).join(" ".repeat(gap)), width));
 			}
 		}
-		if (si < stages.length - 1) out.push(fit(" ".repeat(indent + 2) + s.fg("dim", "│"), width));
+		if (si < stages.length - 1) {
+			const band = bands[si];
+			out.push(...band.map((l) => fit(l, width)));
+		}
 	});
 	return out;
 }

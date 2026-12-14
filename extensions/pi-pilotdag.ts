@@ -832,6 +832,15 @@ export default function (pi: ExtensionAPI) {
 					invalidate() {
 						cw = -1;
 					},
+					// Fullscreen mode routes mouse events here: a click opens the full view.
+					handleMouse(event: { type: string; button?: string }) {
+						if (event.type === "click" && (event.button ?? "left") === "left") {
+							void openFullView(ctx);
+							return { handled: true };
+						}
+						if (event.type === "press") return { handled: true };
+						return undefined;
+					},
 				};
 			},
 			{ placement: "aboveEditor" },
@@ -852,6 +861,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const openFullView = async (ctx: ExtensionContext): Promise<void> => {
+		if (activeView) return; // already open
 		const state = getState(ctx) ?? lastState;
 		if (!ctx.hasUI) return;
 		if (!state) {
@@ -869,6 +879,11 @@ export default function (pi: ExtensionAPI) {
 					theme: theme as unknown as Parameters<typeof themeStyler>[0],
 					keybindings: keybindings as unknown as { matches(data: string, id: string): boolean },
 					requestRender: () => tui.requestRender(),
+					cycleWidget: () => {
+						const next: WidgetMode = widgetMode === "compact" ? "mini" : widgetMode === "mini" ? "hidden" : "compact";
+						setMode(ctx, next);
+						return next;
+					},
 					done: () => {
 						activeView = null;
 						done();
@@ -888,19 +903,21 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI) ctx.ui.notify(`PilotDAG widget: ${next}`, "info");
 	};
 
-	pi.registerCommand?.("pilotdag", {
-		description: "PilotDAG: open the full DAG view (or: mini | compact | hide | show)",
-		handler: async (args, ctx) => {
+	const dagCommand = {
+		description: "PilotDAG: open the DAG view · /dag mini | compact | hide",
+		handler: async (args: string, ctx: ExtensionContext) => {
 			const a = (args || "").trim().toLowerCase();
 			if (a === "" || a === "view" || a === "graph" || a === "full") return openFullView(ctx);
 			if (a === "mini" || a === "min") return setMode(ctx, "mini");
 			if (a === "compact" || a === "show" || a === "max") return setMode(ctx, "compact");
 			if (a === "hide" || a === "off") return setMode(ctx, "hidden");
-			if (ctx.hasUI) ctx.ui.notify("Usage: /pilotdag [view | mini | compact | hide]", "info");
+			if (ctx.hasUI) ctx.ui.notify("Usage: /dag [view | mini | compact | hide]", "info");
 		},
-	});
+	};
+	pi.registerCommand?.("dag", dagCommand);
+	pi.registerCommand?.("pilotdag", dagCommand);
 	pi.registerShortcut?.("alt+m", {
-		description: "PilotDAG: cycle widget size (compact → mini → hidden)",
+		description: "PilotDAG: cycle widget size (needs Option-as-Meta on macOS; or use /dag)",
 		handler: async (ctx) => cycleMode(ctx as ExtensionContext),
 	});
 	pi.registerShortcut?.("alt+g", {
@@ -1070,7 +1087,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text" as const,
-							text: `${why} — the DAG was not executed.\n\n${renderOutline(dag)}\n\n${renderTable(dag)}`,
+							text: `${why} — the DAG was not executed. The user already saw the plan as a graph, so do NOT re-print it as a table or list; just ask briefly how to proceed.\n\n${renderOutline(dag)}\n\n${renderTable(dag)}`,
 						},
 					],
 					details: { pilotdag: state, phase: "rejected" },

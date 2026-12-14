@@ -698,6 +698,39 @@ console.log("== v1.10 terminal UI ==");
 	check("/pilotdag mini shows a one-line widget", typeof miniW === "function" && miniW({}, theme).render(100).length === 1);
 	await cmds.pilotdag.handler("compact", modeCtx);
 
+	// v1.11: real edges, Mac-friendly controls.
+	const gp = (nodes) => ({ planId: "g", dag: { task: "t", nodes, createdAt: 0 }, status: Object.fromEntries(nodes.map((x) => [x.id, "pending"])), summaries: {}, isolated: {}, merged: {}, started: {}, approved: true, updatedAt: 0 });
+	const fanIn = ui.graphLines(gp([nn("a", "A", []), nn("b", "B", []), nn("c", "C", ["a", "b"])]), 100, s).join("\n");
+	check("graph draws edges (┬ under parents, ▼ into the child)", fanIn.includes("┬") && fanIn.includes("▼") && fanIn.includes("╰") && fanIn.includes("╯"));
+	check("graph has no stage labels when edges are drawn", !fanIn.includes("STAGE"));
+	const skip = ui.graphLines(gp([nn("a", "A", []), nn("x", "X", []), nn("b", "B", ["a"]), nn("c", "C", ["b", "x"])]), 100, s).join("\n");
+	check("an edge that skips a stage is written in the box", skip.includes("after x"));
+	const cross = ui.graphLines(gp([nn("a", "A", []), nn("b", "B", []), nn("c", "C", ["b"]), nn("d", "D", ["a"])]), 100, s);
+	const order = cross.find((l) => l.includes("╭─ d") && l.includes("╭─ c"));
+	check("children are reordered under their parents (no crossing)", !!order && order.indexOf("╭─ d") < order.indexOf("╭─ c"));
+	const partial = ui.graphLines(gp([nn("a", "A", []), nn("b", "B", []), nn("c", "C", ["a"]), nn("d", "D", ["a", "b"])]), 100, s);
+	const arrowsRow = partial.find((l) => l.includes("▼")) || "";
+	check("each edge gets its own arrow (3 edges → 3 arrows)", (arrowsRow.match(/▼/g) || []).length === 3);
+	const implied = ui.graphLines(gp([nn("a", "A", []), nn("b", "B", ["a"]), nn("c", "C", ["b"]), nn("d", "D", ["a", "b", "c"])]), 100, s).join("\n");
+	check("links implied through other links are not repeated", !implied.includes("after"));
+	check("reduceDeps keeps only direct links", JSON.stringify(ui.reduceDeps([nn("a", "A", []), nn("b", "B", ["a"]), nn("c", "C", ["a", "b"])])[2].deps) === '["b"]');
+	check("widget hint is Mac-friendly (no alt keys)", !ui.widgetLines(st, 120, s, "compact").join("").includes("alt+"));
+	const fv2 = new FullView({ getState: () => st, rows: () => 20, theme: s, keybindings: { matches: () => false }, requestRender() {}, done() {}, cycleWidget: () => "mini" });
+	fv2.handleInput("m");
+	check("m in the full view changes the widget size", fv2.render(100).at(-1).includes("widget: mini"));
+	check("/dag command registered", typeof cmds.dag?.handler === "function");
+	const clickW = [];
+	const clickCtx = mockCtx({ branch: [stateEntry([mkNode("A", [], 0)])] });
+	let opened = false;
+	clickCtx.ui.setWidget = (k, v) => clickW.push(v);
+	clickCtx.ui.setStatus = () => {};
+	clickCtx.ui.custom = async () => { opened = true; };
+	await cmds.dag.handler("compact", clickCtx);
+	const wcomp = clickW.at(-1)({}, theme);
+	wcomp.handleMouse({ type: "click", button: "left" });
+	await new Promise((r) => setTimeout(r, 0));
+	check("clicking the widget opens the full view", opened);
+
 	// Cancelling a plan removes the widget.
 	const cancelPi = mockPi();
 	dagMod.default(cancelPi);

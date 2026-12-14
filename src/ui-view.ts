@@ -1,9 +1,9 @@
 /**
  * ui-view.ts — scrollable full-screen PilotDAG view (overlay).
  *
- * Opened with /pilotdag or alt+g. Shows the boxed DAG, progress and every step's
- * summary. Scroll with ↑/↓ (or j/k), PgUp/PgDn, g/G, the mouse wheel, or by
- * dragging; Esc / q / Enter closes. Content updates live while the plan runs.
+ * Opened with /dag or by clicking the widget. Shows the DAG, progress and every
+ * step's summary. Scroll with ↑/↓ (or j/k), PgUp/PgDn, g/G, the mouse wheel, or by
+ * dragging; m cycles the widget size; Esc / q / Enter closes. Updates live.
  */
 
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -21,6 +21,8 @@ export interface FullViewDeps {
 	keybindings: KeyMatcher;
 	requestRender: () => void;
 	done: () => void;
+	/** Cycle the widget size (compact → mini → hidden); returns the new mode name. */
+	cycleWidget?: () => string;
 }
 
 export class FullView {
@@ -29,6 +31,7 @@ export class FullView {
 	private lastViewport = 10;
 	private lastTotal = 0;
 	private dragY: number | null = null;
+	private widgetNote = "";
 	private readonly s: Styler;
 
 	constructor(private readonly deps: FullViewDeps) {
@@ -62,7 +65,10 @@ export class FullView {
 		else if (k.matches(data, "tui.select.down") || data === "j") this.scrollBy(1);
 		else if (k.matches(data, "tui.select.pageUp") || data === "u" || data === "b") this.scrollBy(-page);
 		else if (k.matches(data, "tui.select.pageDown") || data === "d" || data === " ") this.scrollBy(page);
-		else if (data === "g") this.scrollBy(-Infinity);
+		else if (data === "m" && this.deps.cycleWidget) {
+			this.widgetNote = `widget: ${this.deps.cycleWidget()}`;
+			this.deps.requestRender();
+		} else if (data === "g") this.scrollBy(-Infinity);
 		else if (data === "G") this.scrollBy(Infinity);
 	}
 
@@ -119,7 +125,7 @@ export class FullView {
 			lines.push(border("│") + " " + padded + " " + bar);
 		});
 		const pos = scrollable ? `${this.scroll + 1}–${Math.min(content.length, this.scroll + viewport)} of ${content.length}` : "";
-		const hint = "↑↓ / wheel / drag scroll · PgUp PgDn · g G · esc close";
+		const hint = `↑↓ · wheel · drag to scroll · m widget size${this.widgetNote ? ` (${this.widgetNote})` : ""} · esc close`;
 		const footer = truncateToWidth(` ${hint}${pos ? "   " + pos : ""} `, Math.max(0, w - 4), "…");
 		lines.push(border("╰─") + s.fg("dim", footer) + border("─".repeat(Math.max(0, w - 3 - visibleWidth(footer))) + "╯"));
 		return lines.map((l) => truncateToWidth(l, w));

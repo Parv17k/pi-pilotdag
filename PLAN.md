@@ -263,6 +263,7 @@ State lives in tool-result `details` (the documented branching-safe pattern):
 | **v1.8** | Completion-aware compaction: cut at step boundaries (forget superseded finished steps + keep active work), not by message age; recency fallback | ✅ done |
 | **v1.9** | Step start markers (`next_wave` records dispatched + inline nodes as started); the cut never passes the start of an unfinished step; the `keepRecentTokens` tail is always kept | ✅ done |
 | **v1.10** | Terminal UI (`src/ui.ts`, `src/ui-view.ts`): boxed stage graph, compact/mini/hidden widget (`alt+m`), scrollable full view (`alt+g`, `/pilotdag`), tool result cards, no emoji. Glob-aware write overlap (`test/*a*` vs `test/*b*` run in parallel). Dirty-checkout message names files; merges and inline writers are committed so later worktree waves can start | ✅ done |
+| **v1.11** | Real DAG drawing: edges routed between rows (shared bus when exact, otherwise one track per parent with a separate arrow per edge), children reordered under parents, transitive links hidden, skip-row links noted in the box. Controls that work on macOS without Option-as-Meta: click the widget, `/dag`, `m` in the full view | ✅ done |
 | **v2** | Exact reachability-dead set analysis (CWL/StateComp-style), deterministic eviction option | planned |
 | **v2.5** | Custom colored TUI DAG component (real per-node color, since mermaid colors don't survive the terminal renderer) | planned |
 | **v2.7** | Fully-automatic sub-agent spawning (extension launches children, not just guides) | idea |
