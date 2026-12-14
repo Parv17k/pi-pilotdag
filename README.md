@@ -54,26 +54,36 @@ Two guards keep that safe:
 > *"Prepare a meal for my wife: 1) get groceries, 2) wash + confirm the dish with her +
 > cook it, 3) prepare drinks, 4) clean the dining area."*
 
-`plan_task` produces:
+`plan_task` shows the plan as a boxed graph, stage by stage (steps in one stage run in
+parallel), and waits for **Proceed / Edit / Cancel**:
 
-```mermaid
-graph TD
-    G["✅ Groceries ·main 💾"]
-    W["✅ Wash ·main"]
-    D["✅ Plates ·main"]
-    C["✅ Menu? ·main 💾"]
-    P["🔥 Cook ·delegate 💾"]
-    R["🔥 Drinks ·delegate 💾"]
-    T["⏳ Clean ·main"]
-    G --> W --> P
-    G --> C --> P
-    D --> P
-    G --> R
-    P --> T
-    R --> T
+```text
+◆ Plan ready — waiting for your approval  7 steps · 4 stages · up to 2 in parallel
+
+  STAGE 1 · start
+  ╭─ G ─────────────────── ◆ ╮
+  │ ✓ Groceries              │
+  │ done · inline            │
+  ╰──────────────────────────╯
+    │
+  STAGE 2 · 2 in parallel · after G
+  ╭─ C ─────────────────── ◆ ╮ ╭─ R ─────────────────── ◆ ╮
+  │ ● Menu?                  │ │ ● Drinks                 │
+  │ running · inline         │ │ running · delegate       │
+  ╰──────────────────────────╯ ╰──────────────────────────╯
+  …
+  ✓ done   ● running   ⇄ merge   ○ ready   · waiting   ◆ compaction point
 ```
 
-- `·main / ·delegate` = execution tier. `💾` = compaction point.
+While it runs, a short live widget sits above the editor:
+
+```text
+◆ PilotDAG  ━━━━━━━━━━━━─────────  14%  1/7 done  ● 2 running  ⇄ 1 to merge   alt+m ▾  alt+g ⤢
+  ✓ recon ─▶ ⇄ wc  ● slug  ● rev ─▶ · cli  · readme ─▶ · verify
+  ↳ running slug, rev  ·  merge wc
+```
+
+- `◆` = compaction point. Tiers: `inline` (main agent), `delegate`, `worker` (sub-agents).
 - **Cook ∥ Drinks run in parallel** (both only need Groceries) → two sub-agents.
 - **The payoff moment:** standing at node `Clean`, everything from
   Groceries/Wash/Plates/Menu/Cook/Drinks is *reachability-dead* — ~90% of the context is
@@ -90,12 +100,12 @@ No restart. No lost step. No human prompt in between. The agent managed its own 
 user: "complex task…"
   └─ agent calls plan_task(task)
        ├─ one LLM pass → DAG { nodes, deps, tier, compactionPoint, survives }
-       ├─ renders mermaid + a detail table (Pi renders mermaid natively)
+       ├─ shows a boxed, stage-by-stage graph in the terminal
        ├─ shows a ▶ Proceed / ✏ Edit / ✖ Cancel gate  (or auto-approves)
        └─ returns the approved DAG (persisted in the tool result)
   └─ agent executes nodes in order, calling mark_node(id, summary)
-       ├─ live DAG widget updates above the editor
-       └─ at a 💾 node, when context ≥ threshold → smart compaction is scheduled
+       ├─ live progress widget above the editor (alt+m to shrink / hide)
+       └─ at a ◆ compaction point, when context ≥ threshold → smart compaction is scheduled
   └─ turn_end → summarize the reachability-dead context (continue: true) → run keeps going
   └─ 🎉 task finished with a small, relevant context
 ```
@@ -103,6 +113,27 @@ user: "complex task…"
 Compaction uses the same engine as the manual `compact_context` tool: the most recent
 ~20k tokens stay **verbatim**, cuts land only on valid boundaries (no orphaned tool
 results), and the summary is focused by the DAG's `survives` notes.
+
+---
+
+## Terminal UI
+
+| Where | What you see |
+|---|---|
+| **Plan approval** | Boxed graph, stage by stage, with step status and tier |
+| **Widget** (above the editor) | Progress bar, counts, one-line stage pipeline, what is running now |
+| **Tool results** | One-glance cards: `✓ wc done ━━━── 3/7`, `▶ launch slug · rev (worktrees)`, `⇄ merged wc` |
+| **Full view** | Scrollable overlay with the graph and every step's summary and files |
+
+| Control | Action |
+|---|---|
+| `alt+m` | Cycle the widget: **compact → mini (one line) → hidden** (footer shows `◆ PilotDAG 3/7`) |
+| `alt+g` or `/pilotdag` | Open the full view. Scroll with ↑↓ / j k, PgUp PgDn, g G, **mouse wheel or drag**; Esc closes |
+| `/pilotdag mini` · `compact` · `hide` | Set the widget size directly |
+| `ctrl+o` (Pi's expand key) | Expand a tool card to see full details |
+
+The widget leaves the screen when the plan finishes or is cancelled. All drawing uses
+single-width symbols (no emoji), so lines never break or misalign in any terminal.
 
 ---
 
@@ -252,14 +283,14 @@ because removing stale noise reduces context rot (e.g. ReCAP's gains over full h
 ## Roadmap
 
 - [x] **v0** — `compact_context` (agent-judgment compaction, continue-in-place)
-- [x] **v1** — `plan_task` + mermaid DAG + confirm gate + `mark_node` + widget + DAG-informed compaction
+- [x] **v1** — `plan_task` + DAG + confirm gate + `mark_node` + widget + DAG-informed compaction
 - [x] **v1.5** — agent-driven multi-agent orchestration (`next_wave`: tier→agent mapping, sub-agent task prompts)
 - [x] **v1.6** — conflict-aware execution: write-set scheduling + worktree isolation + read-only parallelism + merge checkpoints
 - [x] **v1.7** — race-safe event state, `running` status (no double dispatch), self-contained sub-agent prompts, patch-based merge + `mark_merged`, clean-checkout check
 - [x] **v1.8** — compaction cuts at step boundaries (forget finished steps, not old messages)
 - [x] **v1.9** — step start markers: compaction never cuts into an unfinished step; recent tail always kept
+- [x] **v1.10** — terminal UI: boxed stage graph, compact / mini / hidden widget, scrollable full view (`alt+g`), result cards; glob-aware parallel lanes; clear "commit to keep the checkout clean" guidance
 - [ ] **v2** — exact reachability-dead set analysis (CWL/StateComp-style) + deterministic eviction option
-- [ ] **v2.5** — custom colored TUI DAG component (mermaid colors don't survive the terminal renderer)
 - [ ] **v2.7** — fully-automatic sub-agent spawning (extension launches children, not just guides)
 - [ ] **v3** — auto mode: threshold-triggered DAG compaction with no agent prompt
 

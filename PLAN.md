@@ -262,6 +262,7 @@ State lives in tool-result `details` (the documented branching-safe pattern):
 | **v1.7** | Review fixes: event-based state (parallel `mark_node` safe), `running` status, node `prompt` + file rule in sub-agent tasks, tier-0 writers inline, patch-based merge + `mark_merged`, clean-checkout check, no compaction while nodes run | ✅ done |
 | **v1.8** | Completion-aware compaction: cut at step boundaries (forget superseded finished steps + keep active work), not by message age; recency fallback | ✅ done |
 | **v1.9** | Step start markers (`next_wave` records dispatched + inline nodes as started); the cut never passes the start of an unfinished step; the `keepRecentTokens` tail is always kept | ✅ done |
+| **v1.10** | Terminal UI (`src/ui.ts`, `src/ui-view.ts`): boxed stage graph, compact/mini/hidden widget (`alt+m`), scrollable full view (`alt+g`, `/pilotdag`), tool result cards, no emoji. Glob-aware write overlap (`test/*a*` vs `test/*b*` run in parallel). Dirty-checkout message names files; merges and inline writers are committed so later worktree waves can start | ✅ done |
 | **v2** | Exact reachability-dead set analysis (CWL/StateComp-style), deterministic eviction option | planned |
 | **v2.5** | Custom colored TUI DAG component (real per-node color, since mermaid colors don't survive the terminal renderer) | planned |
 | **v2.7** | Fully-automatic sub-agent spawning (extension launches children, not just guides) | idea |

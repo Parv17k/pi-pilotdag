@@ -6,7 +6,8 @@
  * validated without a live LLM. Run: node test/smoke.mjs
  */
 import { execFileSync as execFileSyncForJiti } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -76,7 +77,9 @@ const CANNED_DAG = {
 	],
 };
 
-function mockCtx({ branch = [], percent = 10, cwd = ROOT } = {}) {
+// Default cwd: a fresh non-git folder, so results do not depend on the repo state of this checkout.
+const DEFAULT_CWD = mkdtempSync(join(tmpdir(), "pilotdag-cwd-"));
+function mockCtx({ branch = [], percent = 10, cwd = DEFAULT_CWD } = {}) {
 	return {
 		model: { id: "test/model" },
 		modelRegistry: {
@@ -167,9 +170,9 @@ check("plan_task returned details.pilotdag", !!planState);
 check("DAG has 5 nodes", planState?.dag?.nodes?.length === 5);
 check("DAG approved after Proceed", planState?.approved === true);
 const text = planResult.content?.[0]?.text || "";
-check("result contains a mermaid block", text.includes("```mermaid"));
-check("mermaid has graph TD", text.includes("graph TD"));
-check("mermaid marks compaction points", text.includes("💾"));
+check("result contains a stage outline", text.includes("Stage 1:"));
+check("outline shows parallel stages", text.includes("(parallel)"));
+check("outline marks compaction points", text.includes("💾"));
 check("result contains a detail table", text.includes("| Node |"));
 check("tier-1 node mapped to delegate agent", planState?.dag?.nodes?.find((n) => n.id === "P")?.agent === "delegate");
 check("deps preserved (P depends on G,C)", JSON.stringify(planState?.dag?.nodes?.find((n) => n.id === "P")?.deps) === JSON.stringify(["G", "C"]));
@@ -557,6 +560,154 @@ const teHandler = dagPi.handlers.turn_end[0];
 const teResult = await teHandler(turnEvent, teCtx);
 check("turn_end returned a compaction draft", teResult?.entries?.some((e) => e.type === "compaction"));
 check("turn_end set continue:true", teResult?.continue === true);
+
+// ---- v1.10: glob-aware lanes, dirty-checkout help, terminal UI ----
+console.log("== v1.10 scheduling fixes ==");
+{
+	const g = (id, writes) => ({ ...mkNode(id, writes, 2) });
+	const lanes = dagMod.partitionWaves([
+		g("wc", ["src/wordcount.js", "test/*wordcount*"]),
+		g("slug", ["src/slugify.js", "test/*slugify*"]),
+		g("rev", ["src/reverse.js", "test/*reverse*"]),
+	]).writeLanes;
+	check("disjoint globs in one folder share a lane (run in parallel)", lanes.length === 1 && lanes[0].length === 3);
+	check("'**' still overlaps everything below it", dagMod.partitionWaves([g("a", ["src/**"]), g("b", ["src/x.js"])]).writeLanes.length === 2);
+	check("'*.js' overlaps a matching file", dagMod.partitionWaves([g("a", ["test/*.js"]), g("b", ["test/a.js"])]).writeLanes.length === 2);
+	check("folder overlaps its contents", dagMod.partitionWaves([g("a", ["src"]), g("b", ["src/a.js"])]).writeLanes.length === 2);
+	check("different folders do not overlap", dagMod.partitionWaves([g("a", ["src/*.js"]), g("b", ["docs/*.md"])]).writeLanes.length === 1);
+
+	// Dirty checkout: the warning names the files and the fix.
+	const { execFileSync: ex } = await import("node:child_process");
+	const { writeFileSync } = await import("node:fs");
+	const dirtyRepo = mkdtempSync(join(tmpdir(), "pilotdag-dirty-"));
+	ex("git", ["init", "-q"], { cwd: dirtyRepo });
+	ex("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: dirtyRepo });
+	writeFileSync(join(dirtyRepo, ".tool.lock"), "x");
+	settle();
+	const dw = await dagPi.tools.next_wave.execute("dw", {}, undefined, undefined, mockCtx({ branch: [stateEntry([mkNode("W", ["a.txt"], 2)])], cwd: dirtyRepo }));
+	const dwText = dw.content?.[0]?.text || "";
+	check("dirty warning names the dirty file", dwText.includes(".tool.lock"));
+	check("dirty warning says how to fix it", dwText.includes("git commit") && dwText.includes(".gitignore"));
+	check("wave card data carries the warning", (dw.details?.ui?.warning || "").includes(".tool.lock"));
+	check("wave card data lists queued writers", dw.details?.ui?.queued?.includes("W"));
+	settle();
+	const mergeState = stateEntry([mkNode("M", ["m.txt"], 2)], { M: "done" }, { M: "ok" }, { M: true });
+	const mw = await dagPi.tools.next_wave.execute("mw", {}, undefined, undefined, mockCtx({ branch: [mergeState] }));
+	check("merge checkpoint asks to commit before mark_merged", (mw.content?.[0]?.text || "").includes("COMMIT"));
+	check("wave card data lists merges", mw.details?.ui?.merge?.includes("M"));
+	settle();
+}
+
+console.log("== v1.10 terminal UI ==");
+{
+	const ui = await jiti.import(`${ROOT}/src/ui.ts`);
+	const { FullView } = await jiti.import(`${ROOT}/src/ui-view.ts`);
+	const { visibleWidth } = await jiti.import("@earendil-works/pi-tui");
+	const nn = (id, label, deps, tier = 1, cp = false) => ({ id, label, deps, tier, agent: "x", writes: [], compactionPoint: cp, survives: "" });
+	const nodes = [
+		nn("recon", "Inspect repo conventions", [], 1, true),
+		nn("wc", "Implement wordcount cmd + tests", ["recon"], 2),
+		nn("slug", "Implement slugify cmd + tests", ["recon"], 2),
+		nn("rev", "Implement reverse cmd + tests", ["recon"], 2),
+		nn("cli", "Register 3 commands in src/cli.js", ["wc", "slug", "rev"], 0),
+		nn("verify", "Run npm test and fix failures", ["cli"], 2),
+	];
+	const st = {
+		planId: "u", dag: { task: "Add three commands to textkit and verify with npm test", nodes, createdAt: 0 },
+		status: { recon: "done", wc: "done", slug: "running", rev: "running", cli: "pending", verify: "pending" },
+		summaries: { recon: "ESM project; tests in test/<name>.test.js; cli.js dispatches via a commands object. ".repeat(4) },
+		isolated: { wc: true }, merged: {}, started: {}, approved: true, updatedAt: 0,
+	};
+	const s = ui.plainStyler;
+	const allFit = (lines, w) => lines.every((l) => visibleWidth(l) <= w);
+	const noEmoji = (lines) => lines.every((l) => !/[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{231B}\u{23F3}]/u.test(l));
+	let fitsAll = true;
+	let emojiFree = true;
+	for (const w of [20, 32, 48, 60, 80, 100, 140, 200]) {
+		const sets = [
+			ui.widgetLines(st, w, s, "compact"),
+			ui.widgetLines(st, w, s, "mini"),
+			ui.graphLines(st, w, s),
+			ui.planCardLines(st, w, s, "approval"),
+			ui.fullViewLines(st, w, s),
+			new FullView({ getState: () => st, rows: () => 30, theme: s, keybindings: { matches: () => false }, requestRender() {}, done() {} }).render(w),
+		];
+		for (const lines of sets) {
+			if (!allFit(lines, w)) fitsAll = false;
+			if (!noEmoji(lines)) emojiFree = false;
+		}
+	}
+	check("every UI line fits the terminal width (20–200 cols)", fitsAll);
+	check("UI uses no emoji (stable widths in every terminal)", emojiFree);
+	check("compact widget is short (≤ 4 lines)", ui.widgetLines(st, 100, s, "compact").length <= 4);
+	check("mini widget is one line", ui.widgetLines(st, 100, s, "mini").length === 1);
+	check("hidden widget renders nothing", ui.widgetLines(st, 100, s, "hidden").length === 0);
+	check("widget never prints step summaries", !ui.widgetLines(st, 200, s, "compact").join("\n").includes("ESM project"));
+	check("stages group parallel steps", JSON.stringify(ui.stagesOf(nodes).map((x) => x.length)) === "[1,3,1,1]");
+	const prog = ui.progressOf(st);
+	check("progress counts done / running / merge", prog.done === 1 && prog.running === 2 && prog.merge === 1);
+	check("full view shows step summaries", ui.fullViewLines(st, 100, s).join("\n").includes("ESM project"));
+
+	// Scrolling: keys and mouse move the window; it stays in range.
+	const keys = { matches: (d, id) => (id === "tui.select.down" && d === "DOWN") || (id === "tui.select.cancel" && d === "ESC") };
+	let closed = false;
+	const fv = new FullView({ getState: () => st, rows: () => 12, theme: s, keybindings: keys, requestRender() {}, done() { closed = true; } });
+	const first = fv.render(80)[1];
+	fv.handleInput("DOWN");
+	fv.handleInput("DOWN");
+	check("down key scrolls the full view", fv.render(80)[1] !== first);
+	fv.handleInput("G");
+	const bottom = fv.render(80);
+	fv.handleMouse({ type: "wheel", y: 0, wheelDelta: -100 });
+	check("mouse wheel scrolls back to the top", fv.render(80)[1] === first && bottom[1] !== first);
+	fv.handleMouse({ type: "press", y: 5 });
+	fv.handleMouse({ type: "drag", y: 2 });
+	check("dragging scrolls", fv.render(80)[1] !== first);
+	fv.handleInput("ESC");
+	check("esc closes the full view", closed);
+
+	// Tools render result cards; commands and shortcuts are registered.
+	const uiPi = mockPi();
+	const cmds = {};
+	const keysReg = {};
+	uiPi.registerCommand = (name, o) => (cmds[name] = o);
+	uiPi.registerShortcut = (k, o) => (keysReg[k] = o);
+	dagMod.default(uiPi);
+	check("/pilotdag command registered", typeof cmds.pilotdag?.handler === "function");
+	check("alt+m (resize) and alt+g (full view) shortcuts registered", !!keysReg["alt+m"] && !!keysReg["alt+g"]);
+	check("all PilotDAG tools have result cards", ["plan_task", "next_wave", "mark_node", "mark_merged", "pilotdag_status"].every((t) => typeof uiPi.tools[t].renderResult === "function"));
+	const theme = { fg: (_t, x) => x, bold: (x) => x };
+	const card = uiPi.tools.mark_node.renderResult(
+		{ content: [{ type: "text", text: "ok" }], details: { pilotdag: st, pilotdagEvent: { planId: "u", kind: "done", id: "wc", summary: "Created src/wordcount.js" }, ui: { merge: true } } },
+		{ expanded: false, isPartial: false }, theme, {},
+	);
+	const cardText = card.render(80).join("\n");
+	check("mark_node card shows ✓, progress and summary", cardText.includes("✓ wc") && cardText.includes("1/6") && cardText.includes("Created src/wordcount.js"));
+	const planCard = uiPi.tools.plan_task.renderResult({ content: [], details: { pilotdag: st, phase: "approval" } }, { expanded: false, isPartial: true }, theme, {});
+	check("plan card shows the boxed graph while waiting for approval", planCard.render(100).join("\n").includes("╭─ wc"));
+
+	// Widget mode switching via the command.
+	const widgets = [];
+	const modeCtx = mockCtx({ branch: [stateEntry([mkNode("A", [], 0)])] });
+	modeCtx.ui.setWidget = (k, v) => widgets.push(v);
+	modeCtx.ui.setStatus = () => {};
+	await cmds.pilotdag.handler("hide", modeCtx);
+	check("/pilotdag hide removes the widget", widgets.at(-1) === undefined);
+	await cmds.pilotdag.handler("mini", modeCtx);
+	const miniW = widgets.at(-1);
+	check("/pilotdag mini shows a one-line widget", typeof miniW === "function" && miniW({}, theme).render(100).length === 1);
+	await cmds.pilotdag.handler("compact", modeCtx);
+
+	// Cancelling a plan removes the widget.
+	const cancelPi = mockPi();
+	dagMod.default(cancelPi);
+	const cw = [];
+	const cctx = mockCtx();
+	cctx.ui.select = async () => "✖ Cancel";
+	cctx.ui.setWidget = (k, v) => cw.push(v);
+	await cancelPi.tools.plan_task.execute("cx", { task: "x" }, undefined, undefined, cctx);
+	check("cancel removes the widget", cw.length > 0 && cw.at(-1) === undefined);
+}
 
 console.log(failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

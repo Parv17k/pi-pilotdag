@@ -30,6 +30,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "typebox";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -40,6 +41,22 @@ import {
 	summarizeContext,
 	buildCompactionDraft,
 } from "../src/compaction-engine";
+import {
+	detailLines,
+	miniProgress,
+	planCardLines,
+	plainStyler,
+	progressOf,
+	stagesOf,
+	statusText,
+	themeStyler,
+	waveCardLines,
+	widgetLines,
+	type Styler,
+	type WaveUi,
+	type WidgetMode,
+} from "../src/ui";
+import { FullView } from "../src/ui-view";
 
 // ---------------------------------------------------------------------------
 // DAG types
@@ -453,23 +470,7 @@ function initStatus(dag: Dag): Record<string, NodeStatus> {
 // Rendering
 // ---------------------------------------------------------------------------
 
-function statusIcon(status: NodeStatus | undefined): string {
-	return status === "done" ? "✅" : status === "running" ? "🔥" : "⏳";
-}
 
-function renderMermaid(dag: Dag, status: Record<string, NodeStatus>): string {
-	const lines = ["graph TD"];
-	for (const n of dag.nodes) {
-		const icon = statusIcon(status[n.id]);
-		const comp = n.compactionPoint ? " 💾" : "";
-		const label = `${icon} ${n.label} ·${n.agent}${comp}`.replace(/"/g, "'");
-		lines.push(`    ${n.id}["${label}"]`);
-	}
-	for (const n of dag.nodes) {
-		for (const d of n.deps) lines.push(`    ${d} --> ${n.id}`);
-	}
-	return "```mermaid\n" + lines.join("\n") + "\n```";
-}
 
 function renderTable(dag: Dag): string {
 	const rows = ["| Node | Agent | Writes | 💾 | Survives |", "|---|---|---|---|---|"];
@@ -482,23 +483,17 @@ function renderTable(dag: Dag): string {
 	return rows.join("\n");
 }
 
-function renderWidget(state: DagState): string[] {
-	const { dag, status, summaries } = state;
-	const done = dag.nodes.filter((n) => status[n.id] === "done").length;
-	const running = dag.nodes.filter((n) => status[n.id] === "running").length;
-	const merges = dag.nodes.filter((n) => needsMerge(state, n.id)).length;
-	const header =
-		` PilotDAG ── ${done}/${dag.nodes.length} done` +
-		(running ? ` · 🔥 ${running} running` : "") +
-		(merges ? ` · 🔀 ${merges} to merge` : "");
-	const nodeLines = dag.nodes.map((n) => {
-		const icon = statusIcon(status[n.id]);
-		const merge = needsMerge(state, n.id) ? " 🔀" : "";
-		const sum = summaries[n.id] ? ` → ${summaries[n.id]}` : "";
-		return `${icon} ${n.id} ${n.label}${n.compactionPoint ? " 💾" : ""}${merge}${sum}`;
-	});
-	return [header, ...nodeLines];
+function truncateLine(text: string, width: number): string {
+	return truncateToWidth(text, Math.max(0, width), "…");
 }
+
+/** Plain-text stage outline (what the model sees; the user sees the boxed graph). */
+function renderOutline(dag: Dag): string {
+	return stagesOf(dag.nodes)
+		.map((stage, i) => `Stage ${i + 1}${stage.length > 1 ? " (parallel)" : ""}: ${stage.map((n) => `${n.id} [${n.label}]${n.deps.length ? ` after ${n.deps.join(",")}` : ""}${n.compactionPoint ? " 💾" : ""}`).join("; ")}`)
+		.join("\n");
+}
+
 
 function buildDagCompactionInstructions(state: DagState): string {
 	const done = state.dag.nodes.filter((n) => state.status[n.id] === "done");
@@ -634,24 +629,87 @@ function normalizeWritePath(p: string): string {
 		.toLowerCase();
 }
 
-/** Conservative single-path overlap: exact, directory containment, or glob-prefix. */
+/** Can two single-segment glob patterns (*, ?, [..] treated as ?) match a common name? */
+function segmentsCanMatch(a: string, b: string): boolean {
+	const tok = (p: string): string[] => {
+		const out: string[] = [];
+		for (let i = 0; i < p.length; i++) {
+			if (p[i] === "[") {
+				const close = p.indexOf("]", i + 1);
+				if (close > i) {
+					out.push("?");
+					i = close;
+					continue;
+				}
+			}
+			out.push(p[i]);
+		}
+		return out;
+	};
+	const x = tok(a);
+	const y = tok(b);
+	const seen = new Set<string>();
+	const stack: Array<[number, number]> = [[0, 0]];
+	while (stack.length) {
+		const [i, j] = stack.pop()!;
+		const key = `${i},${j}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		if (i === x.length && j === y.length) return true;
+		const cx = x[i];
+		const cy = y[j];
+		if (cx === "*") {
+			stack.push([i + 1, j]); // star matches nothing
+			if (j < y.length) stack.push([i, j + 1]); // star absorbs one char/token of the other side
+		}
+		if (cy === "*") {
+			stack.push([i, j + 1]);
+			if (i < x.length) stack.push([i + 1, j]);
+		}
+		if (cx !== undefined && cy !== undefined && cx !== "*" && cy !== "*") {
+			if (cx === "?" || cy === "?" || cx === cy) stack.push([i + 1, j + 1]);
+		}
+	}
+	return false;
+}
+
+/**
+ * Practical rule for two wildcard segments: "*wordcount*" and "*slugify*" can
+ * technically both match "wordcountslugify", but planners use such globs to mean
+ * "files about X". When BOTH segments contain "*", treat them as overlapping only
+ * if a literal piece of one contains a literal piece of the other (e.g. "*.js" and
+ * "*.test.js"), or one has no literal text at all.
+ */
+function literalsRelated(a: string, b: string): boolean {
+	if (!a.includes("*") || !b.includes("*")) return true;
+	const pieces = (p: string) => p.split(/[*?]|\[[^\]]*\]/).filter((x) => x.length > 0);
+	const pa = pieces(a);
+	const pb = pieces(b);
+	if (pa.length === 0 || pb.length === 0) return true;
+	return pa.some((x) => pb.some((y) => x.includes(y) || y.includes(x)));
+}
+
+/**
+ * Could two write paths/globs touch the same file? Compared segment by segment:
+ * exact names must match, single-segment globs must be able to match a common
+ * name, `**` overlaps everything below it, and a directory overlaps its contents.
+ * Conservative: when unsure, it says "overlap".
+ */
 function pathOverlaps(a: string, b: string): boolean {
 	const pa = normalizeWritePath(a);
 	const pb = normalizeWritePath(b);
 	if (!pa || !pb) return false;
 	if (pa === pb) return true;
-	if (pa.startsWith(pb + "/") || pb.startsWith(pa + "/")) return true;
-	const hasGlob = (s: string) => /[*?[\]]/.test(s);
-	if (hasGlob(pa) || hasGlob(pb)) {
-		// "**" or an empty static prefix matches broadly — treat as overlapping (safe).
-		if (pa.startsWith("**") || pb.startsWith("**")) return true;
-		const staticPrefix = (s: string) => s.split(/[*?[\]]/)[0].replace(/\/+$/, "");
-		const sa = staticPrefix(pa);
-		const sb = staticPrefix(pb);
-		if (sa === "" || sb === "") return true;
-		if (sa === sb || sa.startsWith(sb + "/") || sb.startsWith(sa + "/")) return true;
+	const sa = pa.split("/");
+	const sb = pb.split("/");
+	const n = Math.min(sa.length, sb.length);
+	for (let i = 0; i < n; i++) {
+		if (sa[i] === "**" || sb[i] === "**") return true;
+		if (!segmentsCanMatch(sa[i], sb[i])) return false;
+		if (!literalsRelated(sa[i], sb[i])) return false;
 	}
-	return false;
+	// One path is a prefix of the other (directory containment).
+	return true;
 }
 
 /** True if any path in `a` could refer to the same file as any path in `b`. */
@@ -693,6 +751,8 @@ export interface GitInfo {
 	hasHead: boolean;
 	/** No uncommitted changes (pi-subagents worktrees require a clean checkout). */
 	clean: boolean;
+	/** Paths that make the checkout dirty (first few), for a helpful message. */
+	dirty?: string[];
 }
 
 function gitInfo(cwd: string): GitInfo {
@@ -706,8 +766,13 @@ function gitInfo(cwd: string): GitInfo {
 	const inside = run(["rev-parse", "--is-inside-work-tree"]);
 	if (!inside || inside.trim() !== "true") return { repo: false, hasHead: false, clean: false };
 	const hasHead = run(["rev-parse", "--verify", "-q", "HEAD"]) !== null;
-	const status = run(["status", "--porcelain"]);
-	return { repo: true, hasHead, clean: status !== null && status.trim() === "" };
+	// Same check pi-subagents uses (its own .pi/subagents folder does not count).
+	const status = run(["status", "--porcelain", "--", ":!.pi/subagents"]);
+	const dirty = (status ?? "")
+		.split("\n")
+		.map((l) => l.slice(3).trim())
+		.filter((l) => l.length > 0);
+	return { repo: true, hasHead, clean: status !== null && dirty.length === 0, dirty: dirty.slice(0, 5) };
 }
 
 // ---------------------------------------------------------------------------
@@ -728,8 +793,155 @@ export default function (pi: ExtensionAPI) {
 		overlay.items.push({ toolCallId, event });
 	};
 
+	// ----- UI state -----
+	let widgetMode: WidgetMode = "compact";
+	let lastState: DagState | null = null;
+	let activeView: FullView | null = null;
+
+	const uiStyler = (ctx: ExtensionContext): Styler => {
+		const theme = (ctx.ui as { theme?: Parameters<typeof themeStyler>[0] }).theme;
+		return theme ? themeStyler(theme) : plainStyler;
+	};
+
 	const showWidget = (ctx: ExtensionContext, state: DagState): void => {
-		if (ctx.hasUI) ctx.ui.setWidget("pilotdag", renderWidget(state), { placement: "aboveEditor" });
+		lastState = state;
+		activeView?.refresh();
+		if (!ctx.hasUI) return;
+		const setStatus = (ctx.ui as { setStatus?: (k: string, v: string | undefined) => void }).setStatus;
+		if (widgetMode === "hidden") {
+			ctx.ui.setWidget("pilotdag", undefined);
+			setStatus?.call(ctx.ui, "pilotdag", statusText(state, uiStyler(ctx)));
+			return;
+		}
+		setStatus?.call(ctx.ui, "pilotdag", undefined);
+		const mode = widgetMode;
+		ctx.ui.setWidget(
+			"pilotdag",
+			(_tui, theme) => {
+				const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+				let cw = -1;
+				let cached: string[] = [];
+				return {
+					render(width: number): string[] {
+						if (width !== cw) {
+							cached = widgetLines(state, width, s, mode);
+							cw = width;
+						}
+						return cached;
+					},
+					invalidate() {
+						cw = -1;
+					},
+				};
+			},
+			{ placement: "aboveEditor" },
+		);
+	};
+
+	const clearWidget = (ctx: ExtensionContext): void => {
+		if (!ctx.hasUI) return;
+		ctx.ui.setWidget("pilotdag", undefined);
+		(ctx.ui as { setStatus?: (k: string, v: string | undefined) => void }).setStatus?.call(ctx.ui, "pilotdag", undefined);
+	};
+
+	const setMode = (ctx: ExtensionContext, mode: WidgetMode): void => {
+		widgetMode = mode;
+		const state = getState(ctx) ?? lastState;
+		if (state) showWidget(ctx, state);
+		else clearWidget(ctx);
+	};
+
+	const openFullView = async (ctx: ExtensionContext): Promise<void> => {
+		const state = getState(ctx) ?? lastState;
+		if (!ctx.hasUI) return;
+		if (!state) {
+			ctx.ui.notify("PilotDAG: no active plan yet", "info");
+			return;
+		}
+		lastState = state;
+		const custom = (ctx.ui as { custom?: unknown }).custom;
+		if (typeof custom !== "function") return;
+		await ctx.ui.custom<void>(
+			(tui, theme, keybindings, done) => {
+				const view = new FullView({
+					getState: () => lastState,
+					rows: () => (tui as { terminal?: { rows?: number } }).terminal?.rows ?? 30,
+					theme: theme as unknown as Parameters<typeof themeStyler>[0],
+					keybindings: keybindings as unknown as { matches(data: string, id: string): boolean },
+					requestRender: () => tui.requestRender(),
+					done: () => {
+						activeView = null;
+						done();
+					},
+				});
+				activeView = view;
+				return view as never;
+			},
+			{ overlay: true, overlayOptions: { width: "92%", maxHeight: "90%", anchor: "center" } },
+		);
+		activeView = null;
+	};
+
+	const cycleMode = (ctx: ExtensionContext): void => {
+		const next: WidgetMode = widgetMode === "compact" ? "mini" : widgetMode === "mini" ? "hidden" : "compact";
+		setMode(ctx, next);
+		if (ctx.hasUI) ctx.ui.notify(`PilotDAG widget: ${next}`, "info");
+	};
+
+	pi.registerCommand?.("pilotdag", {
+		description: "PilotDAG: open the full DAG view (or: mini | compact | hide | show)",
+		handler: async (args, ctx) => {
+			const a = (args || "").trim().toLowerCase();
+			if (a === "" || a === "view" || a === "graph" || a === "full") return openFullView(ctx);
+			if (a === "mini" || a === "min") return setMode(ctx, "mini");
+			if (a === "compact" || a === "show" || a === "max") return setMode(ctx, "compact");
+			if (a === "hide" || a === "off") return setMode(ctx, "hidden");
+			if (ctx.hasUI) ctx.ui.notify("Usage: /pilotdag [view | mini | compact | hide]", "info");
+		},
+	});
+	pi.registerShortcut?.("alt+m", {
+		description: "PilotDAG: cycle widget size (compact → mini → hidden)",
+		handler: async (ctx) => cycleMode(ctx as ExtensionContext),
+	});
+	pi.registerShortcut?.("alt+g", {
+		description: "PilotDAG: open the full DAG view",
+		handler: async (ctx) => openFullView(ctx as ExtensionContext),
+	});
+
+	// Restore the widget when a session with an active plan is opened or resumed.
+	pi.on?.("session_start", async (_event, ctx) => {
+		const state = getState(ctx);
+		if (state && state.approved && !isComplete(state)) showWidget(ctx, state);
+	});
+
+	// ----- result-card rendering helpers -----
+	const comp = (fn: (width: number) => string[]) => {
+		let cw = -1;
+		let cached: string[] = [];
+		return {
+			render(width: number): string[] {
+				if (width !== cw) {
+					cached = fn(Math.max(10, width));
+					cw = width;
+				}
+				return cached;
+			},
+			invalidate() {
+				cw = -1;
+			},
+		};
+	};
+	const firstText = (result: { content?: Array<{ type: string; text?: string }> }): string =>
+		(result.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
+	const errorCard = (s: Styler, result: { content?: Array<{ type: string; text?: string }> }) =>
+		comp((w) => [truncateLine(s.fg("warning", "⚠ ") + firstText(result).split("\n")[0], w)]);
+	const callLine = (theme: unknown, tool: string, rest = "") => {
+		const s = themeStyler(theme as Parameters<typeof themeStyler>[0]);
+		return comp((w) => [truncateLine(s.fg("accent", "◆ ") + s.fg("toolTitle", s.bold(tool)) + (rest ? "  " + s.fg("muted", rest) : ""), w)]);
+	};
+	const expandHint = (s: Styler, context: { keyHint?: (id: string, d: string) => string } | undefined) => {
+		const h = context?.keyHint?.("app.tools.expand", "details");
+		return h ? s.fg("dim", "  " + h) : "";
 	};
 
 	const noPlan = (text = "No active PilotDAG plan found. Call plan_task first.") => ({
@@ -750,7 +962,22 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			task: Type.String({ description: "The user's complex task (verbatim or faithfully summarized)." }),
 		}),
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		renderCall(args, theme) {
+			const task = String((args as { task?: string }).task ?? "").replace(/\s+/g, " ");
+			return callLine(theme, "plan_task", task);
+		},
+		renderResult(result, { expanded }, theme, context) {
+			const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+			const d = result.details as { pilotdag?: DagState; phase?: "approval" | "approved" | "rejected" } | undefined;
+			const st = d?.pilotdag;
+			if (!st) return errorCard(s, result as never);
+			const phase = d?.phase ?? (st.approved ? "approved" : "rejected");
+			return comp((w) => [
+				...planCardLines(st, w, s, phase),
+				...(expanded ? ["", ...detailLines(st, w, s)] : phase === "approval" ? [] : [expandHint(s, context as never)].filter(Boolean)),
+			]);
+		},
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const config = loadConfig(ctx.cwd);
 
 			let dag: Dag;
@@ -786,6 +1013,12 @@ export default function (pi: ExtensionAPI) {
 					approved = true;
 					break;
 				}
+
+				// Show the boxed graph in the transcript while the approval dialog is open.
+				onUpdate?.({
+					content: [{ type: "text" as const, text: "PilotDAG plan waiting for approval" }],
+					details: { pilotdag: structuredClone(state), phase: "approval" },
+				} as never);
 
 				const choice = await ctx.ui.select("Proceed with this PilotDAG plan?", [
 					"▶ Proceed",
@@ -827,6 +1060,9 @@ export default function (pi: ExtensionAPI) {
 			state.updatedAt = Date.now();
 
 			if (cancelled || !approved) {
+				// Nothing will run: take the plan off the screen.
+				clearWidget(ctx);
+				lastState = null;
 				const why = cancelled
 					? "PilotDAG plan cancelled by the user"
 					: "PilotDAG plan was NOT approved (too many edit rounds) — ask the user how to proceed";
@@ -834,10 +1070,10 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text" as const,
-							text: `${why} — the DAG was not executed.\n\n${renderMermaid(dag, state.status)}\n\n${renderTable(dag)}`,
+							text: `${why} — the DAG was not executed.\n\n${renderOutline(dag)}\n\n${renderTable(dag)}`,
 						},
 					],
-					details: { pilotdag: state },
+					details: { pilotdag: state, phase: "rejected" },
 				};
 			}
 
@@ -862,12 +1098,12 @@ export default function (pi: ExtensionAPI) {
 						type: "text" as const,
 						text:
 							`PilotDAG plan ${approved ? "approved" : "generated"} for: ${params.task}\n\n` +
-							`Show this DAG to the user, then execute it. ` +
+							`The user already sees this plan as a graph plus a live progress widget, so do NOT re-print the DAG or step-status lists in your replies — just execute it and keep messages short. ` +
 							`Smart compaction fires automatically at 💾 nodes when context is large — you do NOT need to call compact_context manually.` +
-							`${orchestration}\n\n${renderMermaid(dag, state.status)}\n\n${renderTable(dag)}`,
+							`${orchestration}\n\n${renderOutline(dag)}\n\n${renderTable(dag)}`,
 					},
 				],
-				details: { pilotdag: state },
+				details: { pilotdag: state, phase: "approved" },
 			};
 		},
 	});
@@ -893,6 +1129,35 @@ export default function (pi: ExtensionAPI) {
 				}),
 			),
 		}),
+		renderCall(args, theme) {
+			const a = args as { id?: string; outcome?: string };
+			return callLine(theme, "mark_node", `${a.id ?? ""}${a.outcome === "failed" ? "  (failed)" : ""}`);
+		},
+		renderResult(result, { expanded }, theme) {
+			const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+			const d = result.details as { pilotdag?: DagState; pilotdagEvent?: DagEvent; ui?: { merge?: boolean; compacting?: boolean; commit?: boolean } } | undefined;
+			const st = d?.pilotdag;
+			const ev = d?.pilotdagEvent;
+			if (!st || !ev || (ev.kind !== "done" && ev.kind !== "failed")) return errorCard(s, result as never);
+			const node = st.dag.nodes.find((n) => n.id === ev.id);
+			return comp((w) => {
+				const out: string[] = [];
+				if (ev.kind === "failed") {
+					out.push(truncateLine(s.fg("error", "✗ ") + s.bold(ev.id) + s.fg("muted", ` ${node?.label ?? ""}`) + s.fg("error", "  failed → back in the queue"), w));
+					out.push(truncateLine("  " + s.fg("dim", ev.reason.replace(/\s+/g, " ")), w));
+					return out;
+				}
+				const p = progressOf(st);
+				const left = s.fg("success", "✓ ") + s.bold(ev.id) + s.fg("muted", ` ${node?.label ?? ""}`);
+				out.push(truncateLine(`${left}   ${miniProgress(st, s)}${p.complete ? s.fg("success", "  all done") : ""}`, w));
+				const sum = ev.summary.replace(/\s+/g, " ");
+				out.push(truncateLine("  " + s.fg("dim", expanded ? sum : sum.slice(0, 200)), w));
+				if (d?.ui?.merge) out.push(truncateLine("  " + s.fg("warning", "⇄ ran in a worktree: apply its patch, commit, then mark_merged"), w));
+				if (d?.ui?.commit) out.push(truncateLine("  " + s.fg("muted", "↳ commit these changes so the next worktree wave can start"), w));
+				if (d?.ui?.compacting) out.push(truncateLine("  " + s.fg("accent", "◆ compaction point: context will be compacted at turn end"), w));
+				return out;
+			});
+		},
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const config = loadConfig(ctx.cwd);
 			const state = getState(ctx);
@@ -944,19 +1209,28 @@ export default function (pi: ExtensionAPI) {
 			applyEvent(state, event);
 
 			let compactionNote = "";
+			let compacting = false;
 			if (node.compactionPoint) {
 				const usage = ctx.getContextUsage();
 				const percent = usage?.percent ?? 0;
 				if (percent >= config.compactThresholdPercent) {
 					pendingCompaction = { instructions: buildDagCompactionInstructions(state) };
+					compacting = true;
 					compactionNote = ` 💾 compaction point reached (${Math.round(percent)}% context) — will compact at turn end.`;
 				}
 			}
 
 			showWidget(ctx, state);
 
-			const mergeNote = needsMerge(state, node.id)
-				? ` 🔀 This node ran in a worktree: apply its patch (handoff manifest in the sub-agent result's artifactPaths), then call mark_merged(["${node.id}"]).`
+			const merge = needsMerge(state, node.id);
+			const mergeNote = merge
+				? ` 🔀 This node ran in a worktree: apply its patch (handoff manifest in the sub-agent result's artifactPaths), commit it, then call mark_merged(["${node.id}"]).`
+				: "";
+			// Inline / main-checkout writers leave uncommitted changes; later worktree waves need a clean checkout.
+			const laterWriters = state.dag.nodes.some((n) => state.status[n.id] !== "done" && n.tier >= 1 && n.writes.length > 0);
+			const commit = !merge && node.writes.length > 0 && laterWriters && gitInfo(ctx.cwd).repo;
+			const commitNote = commit
+				? ` Commit these changes now (git add -A && git commit -m "pilotdag: ${node.id}") so the next worktree wave can start from a clean checkout.`
 				: "";
 			const upcoming = readyNodes(state);
 			const subagentReady = upcoming.some((n) => n.tier >= 1);
@@ -969,10 +1243,10 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text" as const,
-						text: `Marked node ${node.id} (${node.label}) done.${compactionNote}${mergeNote}${tail}`,
+						text: `Marked node ${node.id} (${node.label}) done.${compactionNote}${mergeNote}${commitNote}${tail}`,
 					},
 				],
-				details: { pilotdag: state, pilotdagEvent: event },
+				details: { pilotdag: state, pilotdagEvent: event, ui: { merge, compacting, commit } },
 			};
 		},
 	});
@@ -987,6 +1261,19 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			ids: Type.Array(Type.String(), { description: "Node ids whose worktree patches are now applied." }),
 		}),
+		renderCall(args, theme) {
+			return callLine(theme, "mark_merged", ((args as { ids?: string[] }).ids ?? []).join(", "));
+		},
+		renderResult(result, _opts, theme) {
+			const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+			const d = result.details as { pilotdag?: DagState; pilotdagEvent?: DagEvent } | undefined;
+			const st = d?.pilotdag;
+			const ev = d?.pilotdagEvent;
+			if (!st || !ev || ev.kind !== "merged") return errorCard(s, result as never);
+			return comp((w) => [
+				truncateLine(s.fg("success", "⇄ merged ") + ev.ids.map((id) => s.bold(id)).join(s.fg("dim", " · ")) + "   " + miniProgress(st, s), w),
+			]);
+		},
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const state = getState(ctx);
 			if (!state) return noPlan();
@@ -1034,6 +1321,15 @@ export default function (pi: ExtensionAPI) {
 		description: "Return the current PilotDAG state (nodes, statuses, summaries, progress) as JSON. Read-only.",
 		promptSnippet: "pilotdag_status: current DAG state as JSON",
 		parameters: Type.Object({}),
+		renderCall(_args, theme) {
+			return callLine(theme, "pilotdag_status");
+		},
+		renderResult(result, { expanded }, theme) {
+			const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+			const st = (result.details as { pilotdag?: DagState } | undefined)?.pilotdag;
+			if (!st) return errorCard(s, result as never);
+			return comp((w) => [...widgetLines(st, w, s, "compact", ""), ...(expanded ? ["", ...detailLines(st, w, s)] : [])]);
+		},
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			const state = getState(ctx);
 			if (!state) {
@@ -1068,6 +1364,20 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet:
 			"next_wave: next conflict-aware wave; marks sub-agent nodes running; shows merge checkpoints",
 		parameters: Type.Object({}),
+		renderCall(_args, theme) {
+			return callLine(theme, "next_wave");
+		},
+		renderResult(result, { expanded }, theme, context) {
+			const s = themeStyler(theme as unknown as Parameters<typeof themeStyler>[0]);
+			const ui = (result.details as { ui?: WaveUi } | undefined)?.ui;
+			if (!ui) return errorCard(s, result as never);
+			return comp((w) => [
+				...waveCardLines(ui, w, s),
+				...(expanded
+					? ["", ...firstText(result as never).split("\n").flatMap((l) => (l ? [truncateLine(s.fg("dim", l), w)] : [""]))]
+					: [expandHint(s, context as never)].filter(Boolean)),
+			]);
+		},
 		async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
 			const state = getState(ctx);
 			if (!state) return noPlan("No active PilotDAG plan. Call plan_task first.");
@@ -1082,9 +1392,10 @@ export default function (pi: ExtensionAPI) {
 			const wave: Array<Record<string, unknown>> = [];
 
 			if (isComplete(state)) {
+				const ui: WaveUi = { launch: [], worktree: false, inline: [], running: [], merge: [], queued: [], complete: true };
 				return {
 					content: [{ type: "text" as const, text: "🎉 All nodes complete — the task is finished." }],
-					details: { wave: [] },
+					details: { wave: [], ui },
 				};
 			}
 
@@ -1094,7 +1405,9 @@ export default function (pi: ExtensionAPI) {
 				parts.push(
 					`🔀 MERGE CHECKPOINT: ${unmerged.map((n) => n.id).join(", ")} finished in isolated worktree(s). ` +
 						`pi-subagents captured each child's changes as a patch plus a handoff manifest (see the child result's artifactPaths; the temporary worktree is removed). ` +
-						`Apply each patch to the main checkout (e.g. git apply), resolve conflicts${files.length ? ` — especially in: ${files.join(", ")}` : ""}, verify the build, then call mark_merged([${unmerged.map((n) => `"${n.id}"`).join(", ")}]). ` +
+						`Apply each patch to the main checkout (e.g. git apply), resolve conflicts${files.length ? ` — especially in: ${files.join(", ")}` : ""}, verify the build, ` +
+						`then COMMIT the result (git add -A && git commit -m "pilotdag: merge ${unmerged.map((n) => n.id).join(", ")}") so the checkout is clean for the next worktree wave, ` +
+						`then call mark_merged([${unmerged.map((n) => `"${n.id}"`).join(", ")}]). ` +
 						`Their dependents stay blocked until then.`,
 				);
 			}
@@ -1118,21 +1431,28 @@ export default function (pi: ExtensionAPI) {
 
 			const git = gitInfo(ctx.cwd);
 			const worktreeOk = git.repo && git.hasHead && git.clean;
+			let warning: string | undefined;
 			let writersToLaunch: DagNode[] = [];
 			if (writeLanes.length > 0) {
 				if (!git.repo) {
 					// No isolation: run writers one at a time in the main checkout.
 					writersToLaunch = [writeLanes[0][0]];
 					deferred.push(...writeLanes.flat().slice(1));
+					warning = "not a git repo — writers run one at a time";
 					parts.push(
 						`⚠ Not a git repo — worktree isolation is unavailable, so writer sub-agents run ONE at a time in the main checkout.`,
 					);
 				} else if (!worktreeOk) {
 					deferred.push(...writeLanes.flat());
+					const dirtyList = (git.dirty ?? []).join(", ");
+					warning = !git.hasHead
+						? "repo has no commit yet — make an initial commit"
+						: `checkout not clean${dirtyList ? `: ${dirtyList}` : ""} — commit it (or .gitignore tool files)`;
 					parts.push(
 						!git.hasHead
 							? `⚠ Writer sub-agents are waiting: this repo has no commit yet. Make an initial commit, then call next_wave again (worktrees branch from HEAD).`
-							: `⚠ Writer sub-agents are waiting: the checkout has uncommitted changes, and pi-subagents worktrees need a clean checkout. Commit or stash, then call next_wave again.`,
+							: `⚠ Writer sub-agents are waiting: the checkout has uncommitted changes${dirtyList ? ` (${dirtyList})` : ""}, and pi-subagents worktrees need a clean checkout. ` +
+								`Commit your work now (git add -A && git commit -m "pilotdag: progress"); if the files are tool/lock files that should not be committed, add them to .gitignore and commit that. Then call next_wave again right away.`,
 					);
 				} else {
 					writersToLaunch = writeLanes[0];
@@ -1213,9 +1533,18 @@ export default function (pi: ExtensionAPI) {
 				showWidget(ctx, state);
 			}
 
+			const ui: WaveUi = {
+				launch: toLaunch.map((n) => n.id),
+				worktree: worktreeIds.length > 0,
+				inline: inlineNow.map((n) => n.id),
+				running: running.map((n) => n.id),
+				merge: unmerged.map((n) => n.id),
+				queued: deferred.map((n) => n.id),
+				...(warning ? { warning } : {}),
+			};
 			return {
 				content: [{ type: "text" as const, text: parts.join("\n\n") }],
-				details: { wave, ...(event ? { pilotdagEvent: event } : {}) },
+				details: { wave, ui, ...(event ? { pilotdagEvent: event } : {}) },
 			};
 		},
 	});
@@ -1276,8 +1605,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// A settled run with a still-pending request will never compact; drop it.
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event: unknown, ctx?: ExtensionContext) => {
 		pendingCompaction = null;
 		overlay = null;
+		// A finished plan stays as a one-line summary until the run settles, then leaves the screen.
+		if (ctx && lastState && progressOf(lastState).complete) {
+			clearWidget(ctx);
+			lastState = null;
+		}
 	});
 }
