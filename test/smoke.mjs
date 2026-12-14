@@ -237,7 +237,7 @@ const rLane = w1Wave.find((w) => w.id === "R");
 check("after G: R becomes a sub-agent lane", !!rLane);
 check("R lane recommends the delegate agent", rLane?.agent === "delegate");
 check("lane task carries dependency context", (rLane?.task || "").includes("groceries acquired"));
-check("next_wave instructs parallel sub-agent spawning", w1Text.includes("parallel sub-agents"));
+check("next_wave gives exactly one subagent call", (w1Text.match(/subagent\(/g) || []).length === 1);
 
 // ---- v1.6: conflict-aware write-set scheduling ----
 console.log("== v1.6 write-set scheduling ==");
@@ -276,9 +276,10 @@ git("commit", "-q", "--allow-empty", "-m", "init");
 const twoWritersEntry = stateEntry([mkNode("A", ["src/a.ts"]), mkNode("B", ["src/b.ts"]), mkNode("RO", [], 1)]);
 const wGit = await dagPi.tools.next_wave.execute("wg", {}, undefined, undefined, mockCtx({ branch: [twoWritersEntry], cwd: gitTmp }));
 const wGitText = wGit.content?.[0]?.text || "";
-check("git repo -> worktree isolation recommended", wGitText.includes("worktree: true"));
-check("disjoint writers placed in Lane 1", wGitText.includes("Lane 1"));
-check("read-only flagged conflict-free (no worktree)", wGitText.includes("NO worktree") || wGitText.includes("parallelize freely"));
+check("several writers -> worktrees", wGitText.includes('"worktree": true'));
+check("whole wave in ONE parallel workflow call", wGitText.includes('"workflow": "parallel"') && (wGitText.match(/subagent\(/g) || []).length === 1);
+check("parallel call lists every node (A, B, RO)", ["A", "B", "RO"].every((id) => wGitText.includes(`"label": "${id}"`)));
+check("read-only node is not isolated", wGit.details?.wave?.find((w) => w.id === "RO")?.worktree === false);
 
 // non-git -> sequential warning (fresh run: the git call above already dispatched these nodes)
 settle();
@@ -354,7 +355,11 @@ check("tier-0 writer done inline", (t0.content?.[0]?.text || "").includes("Do in
 settle();
 fs.writeFileSync(pathmod.join(gitTmp, "dirty.txt"), "x");
 const dirty = await dagPi.tools.next_wave.execute("dy", {}, undefined, undefined, mockCtx({ branch: [stateEntry([mkNode("A", ["src/a.ts"])])], cwd: gitTmp }));
-check("dirty checkout -> writers wait", (dirty.details?.wave || []).length === 0 && (dirty.content?.[0]?.text || "").includes("uncommitted changes"));
+check("dirty checkout: a lone writer still runs (main checkout)", (dirty.details?.wave || []).map((w) => w.id).join() === "A" && dirty.details?.wave?.[0]?.worktree === false);
+settle();
+const dirty2 = await dagPi.tools.next_wave.execute("dy2", {}, undefined, undefined, mockCtx({ branch: [stateEntry([mkNode("A", ["src/a.ts"]), mkNode("B", ["src/b.ts"])])], cwd: gitTmp }));
+check("dirty checkout: parallel writers run one at a time", (dirty2.details?.wave || []).length === 1 && (dirty2.content?.[0]?.text || "").includes("uncommitted changes"));
+check("lone/serial writer gets a single direct call", (dirty2.content?.[0]?.text || "").includes('"agent"') && !(dirty2.content?.[0]?.text || "").includes('"workflow"'));
 fs.unlinkSync(pathmod.join(gitTmp, "dirty.txt"));
 // mark_node rejects a node whose deps are not done
 const early = await dagPi.tools.mark_node.execute("e1", { id: "C", summary: "x" }, undefined, undefined, mockCtx({ branch: raceBranch }));
@@ -584,12 +589,12 @@ console.log("== v1.10 scheduling fixes ==");
 	ex("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: dirtyRepo });
 	writeFileSync(join(dirtyRepo, ".tool.lock"), "x");
 	settle();
-	const dw = await dagPi.tools.next_wave.execute("dw", {}, undefined, undefined, mockCtx({ branch: [stateEntry([mkNode("W", ["a.txt"], 2)])], cwd: dirtyRepo }));
+	const dw = await dagPi.tools.next_wave.execute("dw", {}, undefined, undefined, mockCtx({ branch: [stateEntry([mkNode("W", ["a.txt"], 2), mkNode("W2", ["b.txt"], 2)])], cwd: dirtyRepo }));
 	const dwText = dw.content?.[0]?.text || "";
 	check("dirty warning names the dirty file", dwText.includes(".tool.lock"));
 	check("dirty warning says how to fix it", dwText.includes("git commit") && dwText.includes(".gitignore"));
 	check("wave card data carries the warning", (dw.details?.ui?.warning || "").includes(".tool.lock"));
-	check("wave card data lists queued writers", dw.details?.ui?.queued?.includes("W"));
+	check("wave card data lists queued writers", dw.details?.ui?.queued?.includes("W2"));
 	settle();
 	const mergeState = stateEntry([mkNode("M", ["m.txt"], 2)], { M: "done" }, { M: "ok" }, { M: true });
 	const mw = await dagPi.tools.next_wave.execute("mw", {}, undefined, undefined, mockCtx({ branch: [mergeState] }));

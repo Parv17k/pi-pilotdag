@@ -1104,7 +1104,7 @@ export default function (pi: ExtensionAPI) {
 					? `\n\nOrchestration: the pi-subagents extension is not installed, so run ALL nodes inline yourself. Use next_wave to get ready nodes (treat its sub-agent entries as inline work) and call mark_node after each.`
 					: subagentNodes.length > 0
 					? `\n\nOrchestration (multi-agent): ${subagentNodes.length} node(s) are sub-agent candidates — ${subagentNodes.map((n) => `${n.id}·${recommendedAgent(n.tier)}`).join(", ")}. ` +
-						`Execution loop: (1) call next_wave to get the current ready wave; (2) launch every sub-agent it lists in ONE message using the subagent tool (async: false), and do its inline nodes yourself; ` +
+						`Execution loop: (1) call next_wave to get the current ready wave; (2) make the ONE subagent call it gives you (a single call runs the whole wave in parallel), and do its inline nodes yourself; ` +
 						`(3) call mark_node(id, summary) after each node (outcome "failed" if a sub-agent failed); (4) if next_wave shows a MERGE CHECKPOINT, apply the patches and call mark_merged; (5) repeat until next_wave reports completion. ` +
 						`If the subagent tool is not available, call subagents_enable first.`
 					: `\n\nOrchestration: all nodes are tier 0 — execute them inline in dependency order, calling mark_node after each.`;
@@ -1245,7 +1245,8 @@ export default function (pi: ExtensionAPI) {
 				: "";
 			// Inline / main-checkout writers leave uncommitted changes; later worktree waves need a clean checkout.
 			const laterWriters = state.dag.nodes.some((n) => state.status[n.id] !== "done" && n.tier >= 1 && n.writes.length > 0);
-			const commit = !merge && node.writes.length > 0 && laterWriters && gitInfo(ctx.cwd).repo;
+			const git = !merge && node.writes.length > 0 && laterWriters ? gitInfo(ctx.cwd) : null;
+			const commit = !!git && git.repo && !git.clean; // only when there is actually something to commit
 			const commitNote = commit
 				? ` Commit these changes now (git add -A && git commit -m "pilotdag: ${node.id}") so the next worktree wave can start from a clean checkout.`
 				: "";
@@ -1450,31 +1451,37 @@ export default function (pi: ExtensionAPI) {
 			const worktreeOk = git.repo && git.hasHead && git.clean;
 			let warning: string | undefined;
 			let writersToLaunch: DagNode[] = [];
+			let isolate = false;
 			if (writeLanes.length > 0) {
-				if (!git.repo) {
-					// No isolation: run writers one at a time in the main checkout.
-					writersToLaunch = [writeLanes[0][0]];
-					deferred.push(...writeLanes.flat().slice(1));
-					warning = "not a git repo — writers run one at a time";
-					parts.push(
-						`⚠ Not a git repo — worktree isolation is unavailable, so writer sub-agents run ONE at a time in the main checkout.`,
-					);
-				} else if (!worktreeOk) {
-					deferred.push(...writeLanes.flat());
-					const dirtyList = (git.dirty ?? []).join(", ");
-					warning = !git.hasHead
-						? "repo has no commit yet — make an initial commit"
-						: `checkout not clean${dirtyList ? `: ${dirtyList}` : ""} — commit it (or .gitignore tool files)`;
-					parts.push(
-						!git.hasHead
-							? `⚠ Writer sub-agents are waiting: this repo has no commit yet. Make an initial commit, then call next_wave again (worktrees branch from HEAD).`
-							: `⚠ Writer sub-agents are waiting: the checkout has uncommitted changes${dirtyList ? ` (${dirtyList})` : ""}, and pi-subagents worktrees need a clean checkout. ` +
-								`Commit your work now (git add -A && git commit -m "pilotdag: progress"); if the files are tool/lock files that should not be committed, add them to .gitignore and commit that. Then call next_wave again right away.`,
-					);
+				const lane = writeLanes[0];
+				if (lane.length === 1) {
+					// A lone writer: nothing else writes at the same time, so it works directly
+					// in the main checkout (no worktree, no merge step, no clean-checkout rule).
+					writersToLaunch = lane;
+				} else if (worktreeOk) {
+					// Several writers at once: each gets its own worktree, merged back afterwards.
+					writersToLaunch = lane;
+					isolate = true;
 				} else {
-					writersToLaunch = writeLanes[0];
-					deferred.push(...writeLanes.slice(1).flat());
+					// Parallel writers need worktrees; without a clean repo, run them one at a time.
+					writersToLaunch = [lane[0]];
+					deferred.push(...lane.slice(1));
+					const dirtyList = (git.dirty ?? []).join(", ");
+					warning = !git.repo
+						? "not a git repo — writers run one at a time"
+						: !git.hasHead
+							? "no commit yet — writers run one at a time (commit to enable parallel)"
+							: `checkout not clean${dirtyList ? ` (${dirtyList})` : ""} — writers run one at a time; commit to run them in parallel`;
+					parts.push(
+						!git.repo
+							? `⚠ Not a git repo — worktree isolation is unavailable, so writer sub-agents run ONE at a time in the main checkout.`
+							: !git.hasHead
+								? `⚠ This repo has no commit yet, so writers run one at a time. Make an initial commit to let them run in parallel (worktrees branch from HEAD).`
+								: `⚠ The checkout has uncommitted changes${dirtyList ? ` (${dirtyList})` : ""}, so parallel worktrees are unavailable and writers run one at a time. ` +
+									`To run them in parallel, commit first (git add -A && git commit -m "pilotdag: progress"; .gitignore tool/lock files instead of committing them).`,
+					);
 				}
+				deferred.push(...writeLanes.slice(1).flat());
 			}
 
 			// Inline (tier-0) nodes. Inline writers must not overlap writers in flight or pending merge.
@@ -1486,33 +1493,50 @@ export default function (pi: ExtensionAPI) {
 			deferred.push(...inline.filter((n) => !inlineNow.includes(n)));
 
 			const toLaunch = [...subReadOnly, ...writersToLaunch];
-			const worktreeIds = git.repo && worktreeOk ? writersToLaunch.map((n) => n.id) : [];
+			const worktreeIds = isolate ? writersToLaunch.map((n) => n.id) : [];
 
 			if (toLaunch.length > 0) {
+				const iso = worktreeIds.length > 0;
+				for (const n of toLaunch) {
+					const writer = n.writes.length > 0;
+					wave.push({
+						id: n.id,
+						kind: writer ? "writer" : "read-only",
+						agent: recommendedAgent(n.tier),
+						...(writer ? { writes: n.writes } : {}),
+						worktree: iso && writer,
+						task: subagentTask(n, state),
+					});
+				}
+				// pi-subagents accepts ONE subagent call per turn: a wave of several steps goes
+				// through its built-in "parallel" workflow, which runs them together.
+				const call =
+					toLaunch.length === 1
+						? {
+								agent: recommendedAgent(toLaunch[0].tier),
+								task: subagentTask(toLaunch[0], state),
+								async: false,
+								...(iso ? { worktree: true } : {}),
+							}
+						: {
+								workflow: "parallel",
+								async: false,
+								...(iso ? { worktree: true } : {}),
+								args: {
+									tasks: toLaunch.map((n) => ({ agent: recommendedAgent(n.tier), task: subagentTask(n, state), label: n.id })),
+								},
+							};
 				parts.push(
-					`Launch these as parallel sub-agents — call the subagent tool once per node, ALL in ONE message, with async: false so results return before you call mark_node:`,
+					toLaunch.length === 1
+						? `Launch node ${toLaunch[0].id} (${toLaunch[0].label}) as a sub-agent with exactly this ONE call:`
+						: `Launch nodes ${toLaunch.map((n) => n.id).join(", ")} IN PARALLEL with exactly this ONE subagent call (pi-subagents rejects a second subagent call in the same turn; its "parallel" workflow runs them together and returns their results in this order: ${toLaunch.map((n) => n.id).join(", ")}):`,
+					"subagent(" + JSON.stringify(call, null, 2) + ")",
+					iso
+						? `Writers (${worktreeIds.join(", ")}) run in their own worktrees; each returns a patch to merge afterwards. Read-only nodes create no changes.`
+						: writersToLaunch.length > 0
+							? `Writer ${writersToLaunch.map((n) => n.id).join(", ")} works directly in the main checkout (no worktree, no merge step) — allowed to modify ONLY: ${writersToLaunch.flatMap((n) => n.writes).join(", ")}.`
+							: `All of these are read-only: they must not modify files.`,
 				);
-				if (subReadOnly.length > 0) {
-					parts.push(
-						`Read-only (NO file writes — parallelize freely, NO worktree needed):`,
-						...subReadOnly.map((n) => {
-							const task = subagentTask(n, state);
-							wave.push({ id: n.id, kind: "read-only", agent: recommendedAgent(n.tier), worktree: false, task });
-							return `  • node ${n.id} (${n.label}) → agent: "${recommendedAgent(n.tier)}"\n    task: ${JSON.stringify(task)}`;
-						}),
-					);
-				}
-				if (writersToLaunch.length > 0) {
-					const iso = worktreeIds.length > 0;
-					parts.push(
-						`Lane 1 — writers with disjoint write sets${iso ? " (worktree: true)" : " (no worktree — main checkout)"}:`,
-						...writersToLaunch.map((n) => {
-							const task = subagentTask(n, state);
-							wave.push({ id: n.id, kind: "writer", lane: 1, agent: recommendedAgent(n.tier), writes: n.writes, worktree: iso, task });
-							return `  • node ${n.id} (${n.label}) → agent: "${recommendedAgent(n.tier)}"${iso ? ", worktree: true" : ""}, writes: [${n.writes.join(", ")}]\n    task: ${JSON.stringify(task)}`;
-						}),
-					);
-				}
 			}
 
 			if (inlineNow.length > 0) {
