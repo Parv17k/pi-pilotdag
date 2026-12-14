@@ -1,0 +1,49 @@
+{
+	"name": "pi-pilotdag",
+	"version": "0.1.0",
+	"description": "DAG-driven task planning with smart context compaction for the Pi coding agent. Plan the task graph, confirm it, then execute with compaction at provably-safe points and finish the job.",
+	"keywords": [
+		"pi-package",
+		"pi",
+		"pi-extension",
+		"dag",
+		"context",
+		"compaction",
+		"context-window",
+		"agents",
+		"multi-agent",
+		"long-horizon",
+		"coding-agent"
+	],
+	"license": "MIT",
+	"author": "Parv Khatri",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Parv17k/pi-pilotdag.git"
+	},
+	"type": "module",
+	"pi": {
+		"extensions": [
+			"./extensions/pi-pilotdag.ts",
+			"./extensions/compact-context.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-agent-core": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*",
+		"typebox": "*"
+	},
+	"files": [
+		"extensions",
+		"src",
+		"README.md",
+		"PLAN.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"test": "node test/smoke.mjs",
+		"typecheck": "tsc --noEmit -p tsconfig.json"
+	}
+}

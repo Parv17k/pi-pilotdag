@@ -1,0 +1,5 @@
+node_modules/
+*.log
+verification/
+.DS_Store
+*.tsbuildinfo
