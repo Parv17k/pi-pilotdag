@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="170" viewBox="0 0 1280 170" role="img" aria-label="PilotDAG — built for Pi">
+<defs>
+  <linearGradient id="fbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d0b09" stop-opacity="0"/><stop offset=".35" stop-color="#0d0b09"/><stop offset="1" stop-color="#1c140c"/></linearGradient>
+  <linearGradient id="fl" x1="0" x2="1"><stop offset="0" stop-color="#ff8c00" stop-opacity="0"/><stop offset=".5" stop-color="#ff8c00" stop-opacity=".5"/><stop offset="1" stop-color="#ff8c00" stop-opacity="0"/></linearGradient>
+</defs>
+<rect width="1280" height="170" rx="18" fill="url(#fbg)"/>
+
+<g transform="translate(50,0)">
+<path d="M660 70 H800" stroke="#5c4a38" stroke-width="1.5" fill="none"/>
+<path d="M380 70 C450 70 450 42 520 42 C590 42 590 70 660 70" stroke="#5c4a38" stroke-width="1.5" fill="none"/>
+<circle r="3" fill="#ff8c00"><animateMotion dur="2.4s" begin="-0.3s" repeatCount="indefinite" path="M380 70 C450 70 450 42 520 42 C590 42 590 70 660 70 H800"/></circle>
+<path d="M380 70 H660" stroke="#5c4a38" stroke-width="1.5" fill="none"/>
+<circle r="3" fill="#ff8c00"><animateMotion dur="2.4s" begin="-0.8s" repeatCount="indefinite" path="M380 70 H660 H800"/></circle>
+<path d="M380 70 C450 70 450 98 520 98 C590 98 590 70 660 70" stroke="#5c4a38" stroke-width="1.5" fill="none"/>
+<circle r="3" fill="#ff8c00"><animateMotion dur="2.4s" begin="-1.3s" repeatCount="indefinite" path="M380 70 C450 70 450 98 520 98 C590 98 590 70 660 70 H800"/></circle>
+<circle cx="380" cy="70" r="7" fill="#15100c" stroke="#ffb347" stroke-width="2"/>
+<circle cx="520" cy="42" r="7" fill="#15100c" stroke="#ff8c00" stroke-width="2"/>
+<circle cx="520" cy="42" r="3" fill="#ff8c00"><animate attributeName="opacity" values="1;.2;1" dur="1.2s" begin="0.0s" repeatCount="indefinite"/></circle>
+<circle cx="520" cy="70" r="7" fill="#15100c" stroke="#ff8c00" stroke-width="2"/>
+<circle cx="520" cy="70" r="3" fill="#ff8c00"><animate attributeName="opacity" values="1;.2;1" dur="1.2s" begin="0.2s" repeatCount="indefinite"/></circle>
+<circle cx="520" cy="98" r="7" fill="#15100c" stroke="#ff8c00" stroke-width="2"/>
+<circle cx="520" cy="98" r="3" fill="#ff8c00"><animate attributeName="opacity" values="1;.2;1" dur="1.2s" begin="0.4s" repeatCount="indefinite"/></circle>
+<circle cx="660" cy="70" r="7" fill="#15100c" stroke="#ffb347" stroke-width="2"/>
+<circle cx="800" cy="70" r="7" fill="#15100c" stroke="#8ab860" stroke-width="2"/>
+<text x="800" y="74" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9" text-anchor="middle" fill="#8ab860">✓</text>
+</g>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" text-anchor="middle">
+  <text x="640" y="134" font-size="15" fill="#8a7560">Built for <tspan fill="#ff8c00" font-weight="700">Pi</tspan> · plan → parallel → done · MIT</text>
+</g>
+<rect x="240" y="152" width="800" height="1" fill="url(#fl)"/>
+</svg>

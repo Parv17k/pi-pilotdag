@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="18" viewBox="0 0 1280 18" role="img" aria-label="divider">
+<defs>
+  <linearGradient id="line" x1="0" x2="1"><stop offset="0" stop-color="#ff8c00" stop-opacity="0"/><stop offset=".5" stop-color="#ff8c00" stop-opacity=".55"/><stop offset="1" stop-color="#ff8c00" stop-opacity="0"/></linearGradient>
+  <radialGradient id="dot"><stop offset="0" stop-color="#ffd08a"/><stop offset=".4" stop-color="#ff8c00" stop-opacity=".8"/><stop offset="1" stop-color="#ff8c00" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="0" y="8.5" width="1280" height="1" fill="url(#line)"/>
+<ellipse cy="9" rx="60" ry="5" fill="url(#dot)"><animate attributeName="cx" values="-60;1340" dur="4.5s" repeatCount="indefinite"/></ellipse>
+<g fill="#ff8c00"><circle cx="640" cy="9" r="3"><animate attributeName="opacity" values=".3;1;.3" dur="2s" repeatCount="indefinite"/></circle></g>
+</svg>
